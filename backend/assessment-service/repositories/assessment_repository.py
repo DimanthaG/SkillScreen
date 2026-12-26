@@ -3,12 +3,15 @@ sys.path.append('/common-service')
 
 from repository.base_repository import BaseRepository
 from db import UnitOfWork
-from sqlalchemy import Table, Column, Text, Integer, String, Boolean, DateTime, MetaData, select, insert, update, text, and_
+from sqlalchemy import Table, Column, Text, Integer, String, Boolean, DateTime, MetaData, select, insert, update, text, and_, case, cast, exists, func
 from sqlalchemy.dialects.postgresql import UUID, JSONB, NUMERIC
 from datetime import datetime, timezone, timedelta
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Set, Tuple
 import json
 
+
+REQUIRED_SERVICES = ('audio-ai-service', 'video-ai-service', 'text-service')
+CODING_SERVICE = 'coding-service'
 
 metadata = MetaData()
 
@@ -105,6 +108,13 @@ job_positions_table = Table(
     Column("deleted_at", DateTime),
 )
 
+interview_templates_table = Table(
+    "interview_templates",
+    metadata,
+    Column("id", UUID, primary_key=True),
+    Column("questions", JSONB),
+)
+
 
 # ==========================================
 # REPOSITORY CLASS
@@ -180,62 +190,45 @@ class AssessmentRepository(BaseRepository):
 
         return self._fetch_all(query)
     
-    def check_session_has_service_analysis(
-        self, 
-        interview_id: str, 
-        session_id: str, 
-        service_name: str
-    ) -> bool:
+    def get_session_completion_times(self, interview_id: str) -> List[Dict]:
+        """Get id and completed_at of all sessions for an interview"""
+        query = select(
+            interview_sessions_table.c.id,
+            interview_sessions_table.c.completed_at
+        ).where(
+            interview_sessions_table.c.interview_id == interview_id
+        ).order_by(interview_sessions_table.c.created_at)
+
+        return self._fetch_all(query)
+
+    def get_completed_services(self, interview_id: str) -> Set[Tuple[str, str]]:
         """
-        Check if a specific service has completed analysis for a session
-        
-        Args:
-            interview_id: Interview UUID
-            session_id: Session UUID
-            service_name: 'audio-ai-service', 'video-ai-service', 'text-service'
-        
+        Get which services have analysed which sessions, in one query
+
         Returns:
-            True if service analysis exists, False otherwise
+            Set of (session_id, service_name). Coding analysis is per interview,
+            so its session_id is irrelevant (and may be NULL).
         """
-        query = select(ai_analysis_table).where(
+        query = select(
+            ai_analysis_table.c.session_id,
+            ai_analysis_table.c.service_name
+        ).where(
             and_(
                 ai_analysis_table.c.interview_id == interview_id,
-                ai_analysis_table.c.session_id == session_id,
-                ai_analysis_table.c.service_name == service_name
+                ai_analysis_table.c.service_name.in_(REQUIRED_SERVICES + (CODING_SERVICE,))
             )
-        )
-        
-        result = self.session.execute(query).fetchone()
-        return result is not None
-    
-    def check_coding_analysis_exists(self, interview_id: str) -> bool:
-        """Check if coding analysis exists for interview"""
-        query = select(ai_analysis_table).where(
-            and_(
-                ai_analysis_table.c.interview_id == interview_id,
-                ai_analysis_table.c.service_name == 'coding-service'
-            )
-        )
-        
-        result = self.session.execute(query).fetchone()
-        return result is not None
-    
-    def _check_template_sessions(self, interview_id: str, template_id: str) -> bool:
+        ).distinct()
+
+        return {(str(row.session_id), row.service_name) for row in self.session.execute(query)}
+
+    @staticmethod
+    def _has_coding_analysis(completed: Set[Tuple[str, str]]) -> bool:
+        return any(service_name == CODING_SERVICE for _, service_name in completed)
+
+    def _check_template_sessions(self, template_id: str, actual_session_count: int) -> bool:
         """Check if all template questions have sessions"""
         expected_question_count = self._get_template_question_count(str(template_id))
-        actual_session_count = len(self.get_all_sessions_for_interview(interview_id))
         return expected_question_count <= 0 or actual_session_count >= expected_question_count
-
-    def _check_all_session_services(self, interview_id: str, sessions: List[Dict]) -> bool:
-        """Check if all required services completed for all sessions"""
-        required_services = ['audio-ai-service', 'video-ai-service', 'text-service']
-
-        for session in sessions:
-            session_id = str(session['id'])
-            for service_name in required_services:
-                if not self.check_session_has_service_analysis(interview_id, session_id, service_name):
-                    return False
-        return True
 
     def all_services_completed(self, interview_id: str) -> bool:
         """
@@ -249,25 +242,30 @@ class AssessmentRepository(BaseRepository):
         if not interview:
             return False
 
+        sessions = self.get_session_completion_times(interview_id)
+
         # Check if all template questions have sessions
         template_id = interview.get('template_id')
-        if template_id and not self._check_template_sessions(interview_id, template_id):
+        if template_id and not self._check_template_sessions(template_id, len(sessions)):
             return False
 
-        # Get and validate sessions
-        sessions = self.get_all_sessions_for_interview(interview_id)
         if not sessions:
             return False
 
         # Check all session services
-        if not self._check_all_session_services(interview_id, sessions):
+        completed = self.get_completed_services(interview_id)
+        if any(
+            (str(session['id']), service_name) not in completed
+            for session in sessions
+            for service_name in REQUIRED_SERVICES
+        ):
             return False
 
         # Check coding if required
         settings = interview.get('settings') or {}
         requires_coding = settings.get('requires_coding', False)
 
-        if requires_coding and not self.check_coding_analysis_exists(interview_id):
+        if requires_coding and not self._has_coding_analysis(completed):
             return False
 
         return True
@@ -323,14 +321,13 @@ class AssessmentRepository(BaseRepository):
         session_id: str,
         session_completed_at: datetime,
         timeout_threshold: datetime,
+        completed: Set[Tuple[str, str]],
         result: dict,
         logger
     ):
         """Check services for a session and update result"""
-        required_services = ['audio-ai-service', 'video-ai-service', 'text-service']
-
-        for service_name in required_services:
-            if self.check_session_has_service_analysis(interview_id, session_id, service_name):
+        for service_name in REQUIRED_SERVICES:
+            if (session_id, service_name) in completed:
                 continue
 
             result['all_complete'] = False
@@ -363,6 +360,7 @@ class AssessmentRepository(BaseRepository):
         settings: dict,
         interview_completed_at: datetime,
         timeout_threshold: datetime,
+        completed: Set[Tuple[str, str]],
         result: dict,
         logger
     ):
@@ -370,7 +368,7 @@ class AssessmentRepository(BaseRepository):
         if not settings.get('requires_coding', False):
             return
 
-        if self.check_coding_analysis_exists(interview_id):
+        if self._has_coding_analysis(completed):
             return
 
         result['all_complete'] = False
@@ -452,7 +450,7 @@ class AssessmentRepository(BaseRepository):
         timeout_threshold = datetime.now(timezone.utc) - timedelta(minutes=timeout_minutes)
 
         # Get sessions and check template
-        actual_sessions = self.get_all_sessions_for_interview(interview_id)
+        actual_sessions = self.get_session_completion_times(interview_id)
         actual_session_count = len(actual_sessions)
 
         template_id = interview.get('template_id')
@@ -466,6 +464,8 @@ class AssessmentRepository(BaseRepository):
             result['all_complete'] = False
             logger.warning("no_sessions_found", interview_id=interview_id)
             return result
+
+        completed = self.get_completed_services(interview_id)
 
         # Check each session
         for session in actual_sessions:
@@ -485,14 +485,14 @@ class AssessmentRepository(BaseRepository):
             session_completed_at = self._ensure_timezone_aware(session_completed_at)
             self._process_session_services(
                 interview_id, session_id, session_completed_at,
-                timeout_threshold, result, logger
+                timeout_threshold, completed, result, logger
             )
 
         # Check coding service
         settings = interview.get('settings') or {}
         self._check_coding_service(
             interview_id, settings, interview_completed_at,
-            timeout_threshold, result, logger
+            timeout_threshold, completed, result, logger
         )
 
         # Log result
@@ -502,29 +502,16 @@ class AssessmentRepository(BaseRepository):
     
     def _get_template_question_count(self, template_id: str) -> int:
         """Get number of questions in template"""
-        from sqlalchemy import Table, Column, Text, MetaData, select
-        from sqlalchemy.dialects.postgresql import UUID, JSONB
-        
-        metadata = MetaData()
-        interview_templates_table = Table(
-            "interview_templates",
-            metadata,
-            Column("id", UUID, primary_key=True),
-            Column("questions", JSONB),
-        )
-        
-        query = select(interview_templates_table.c.questions).where(
-            interview_templates_table.c.id == template_id
-        )
-        
-        result = self.session.execute(query).fetchone()
-        
-        if result and result[0]:
-            questions = result[0]
-            if isinstance(questions, list):
-                return len(questions)
-        
-        return 0
+        # Counted in SQL so the question bodies are not transferred
+        questions = cast(interview_templates_table.c.questions, JSONB)
+        query = select(
+            case(
+                (func.jsonb_typeof(questions) == 'array', func.jsonb_array_length(questions)),
+                else_=0
+            )
+        ).where(interview_templates_table.c.id == template_id)
+
+        return self.session.execute(query).scalar() or 0
     
     # ==========================================
     # GET AI ANALYSIS RESULTS
@@ -579,11 +566,26 @@ class AssessmentRepository(BaseRepository):
     
     def assessment_exists(self, interview_id: str) -> bool:
         """Check if assessment already exists for interview"""
-        query = select(assessments_table).where(
-            assessments_table.c.interview_id == interview_id
+        query = select(
+            exists().where(assessments_table.c.interview_id == interview_id)
         )
 
-        return self._fetch_one(query) is not None
+        return bool(self.session.execute(query).scalar())
+
+    def claim_assessment_creation(self, interview_id: str) -> bool:
+        """
+        Call in the transaction that inserts the assessment. Serialises writers
+        for this interview until commit (also across processes, on PostgreSQL).
+
+        Returns:
+            False if an assessment already exists
+        """
+        if self.session.get_bind().dialect.name == 'postgresql':
+            self.session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                {"key": f"assessment:{interview_id.lower()}"}
+            )
+        return not self.assessment_exists(interview_id)
 
     def get_assessment(self, interview_id: str) -> Optional[Dict]:
         """Get existing assessment for interview"""
