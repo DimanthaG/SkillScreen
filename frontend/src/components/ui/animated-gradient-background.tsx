@@ -108,33 +108,57 @@ const AnimatedGradientBackground: React.FC<AnimatedGradientBackgroundProps> = ({
    const containerRef = useRef<HTMLDivElement | null>(null);
 
    useEffect(() => {
-      let animationFrame: number;
+      const container = containerRef.current;
+      if (!container) return;
+
+      let animationFrame = 0;
       let width = startingGap;
       let directionWidth = 1;
+
+      const gradientStopsString = gradientStops
+         .map((stop, index) => `${gradientColors[index]} ${stop}%`)
+         .join(", ");
+
+      const paint = () => {
+         container.style.background = `radial-gradient(${width}% ${width+topOffset}% at 50% 20%, ${gradientStopsString})`;
+      };
 
       const animateGradient = () => {
          if (width >= startingGap + breathingRange) directionWidth = -1;
          if (width <= startingGap - breathingRange) directionWidth = 1;
 
-         if (!Breathing) directionWidth = 0;
          width += directionWidth * animationSpeed;
-
-         const gradientStopsString = gradientStops
-            .map((stop, index) => `${gradientColors[index]} ${stop}%`)
-            .join(", ");
-
-         const gradient = `radial-gradient(${width}% ${width+topOffset}% at 50% 20%, ${gradientStopsString})`;
-
-         if (containerRef.current) {
-            containerRef.current.style.background = gradient;
-         }
+         paint();
 
          animationFrame = requestAnimationFrame(animateGradient);
       };
 
-      animationFrame = requestAnimationFrame(animateGradient);
+      paint();
+      if (!Breathing) return;
 
-      return () => cancelAnimationFrame(animationFrame); // Cleanup animation
+      // Only run the loop while it can be seen and motion is welcome.
+      // (Browsers already stop rAF in hidden tabs.)
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+      let onScreen = true;
+      const sync = () => {
+         cancelAnimationFrame(animationFrame);
+         if (onScreen && !reducedMotion.matches) {
+            animationFrame = requestAnimationFrame(animateGradient);
+         }
+      };
+      const observer = new IntersectionObserver(([entry]) => {
+         onScreen = entry.isIntersecting;
+         sync();
+      });
+      observer.observe(container);
+      reducedMotion.addEventListener("change", sync);
+      sync();
+
+      return () => {
+         observer.disconnect();
+         reducedMotion.removeEventListener("change", sync);
+         cancelAnimationFrame(animationFrame);
+      };
    }, [startingGap, Breathing, gradientColors, gradientStops, animationSpeed, breathingRange, topOffset]);
 
    return (

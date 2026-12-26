@@ -125,6 +125,10 @@ export function UndetectableSection() {
                   <img
                     src={app.logoUrl}
                     alt={`${app.name} logo`}
+                    width={80}
+                    height={80}
+                    loading="lazy"
+                    decoding="async"
                     className="w-full h-full object-contain"
                     style={{ 
                       filter: app.invert ? 'brightness(0) invert(1)' : 'none',
@@ -167,6 +171,10 @@ export function UndetectableSection() {
                       <img
                         src={app.logoUrl}
                         alt={app.name}
+                        width={32}
+                        height={32}
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-contain"
                         style={{ 
                           filter: app.invert ? 'brightness(0) invert(1)' : 'none',
@@ -198,7 +206,7 @@ export function UndetectableSection() {
             <div className="bg-gradient-to-br from-primary-300 to-primary-200 rounded-2xl p-6 md:p-8 border-2 border-green-200 shadow-xl">
               <div className="flex items-center gap-3 mb-4">
                 <div className="w-10 h-10 bg-white rounded-full flex items-center justify-center p-1.5">
-                  <img src="/logo.png" alt="SkillScreen" className="w-full h-full object-contain" />
+                  <img src="/logo.webp" alt="SkillScreen" width={28} height={28} loading="lazy" decoding="async" className="w-full h-full object-contain" />
                 </div>
                 <h3 className="text-2xl md:text-3xl font-bold text-white">
                   SkillScreen
@@ -213,7 +221,7 @@ export function UndetectableSection() {
               <div className="relative bg-white/10 backdrop-blur-sm rounded-xl p-6 h-48 md:h-64 border-2 border-white/20">
                 <div className="flex flex-col items-center justify-center h-full space-y-4">
                   <div className="w-20 h-20 bg-white rounded-2xl flex items-center justify-center shadow-lg p-3">
-                    <img src="/logo.png" alt="SkillScreen" className="w-full h-full object-contain" />
+                    <img src="/logo.webp" alt="SkillScreen" width={56} height={56} loading="lazy" decoding="async" className="w-full h-full object-contain" />
                   </div>
                   <div className="text-center">
                     <p className="text-white font-semibold text-lg mb-2">All-in-One Platform</p>

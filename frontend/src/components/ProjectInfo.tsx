@@ -14,28 +14,28 @@ export default function ProjectInfo() {
             title: "AI Analysis",
             description: "Automated code review and behavioral analysis using state-of-the-art LLMs.",
             details: "Our system utilizes advanced Large Language Models to analyze candidate code for efficiency, readability, and best practices. It also evaluates behavioral responses, providing a comprehensive report on soft skills and cultural fit, ensuring a holistic view of every candidate. The dashboard provides a detailed breakdown of scores across various metrics.",
-            image: "/screenshots/ai-analysis.png",
+            image: "/screenshots/ai-analysis.webp",
             delay: 0.1
         },
         {
             title: "Real-time",
             description: "Live coding environment with collaborative features and instant feedback.",
             details: "Experience a seamless collaborative coding environment. The platform supports multiple languages, syntax highlighting, and real-time execution, allowing interviewers and candidates to code together without latency, mimicking real-world pair programming. See changes instantly as they happen.",
-            image: "/screenshots/realtime.png",
+            image: "/screenshots/realtime.webp",
             delay: 0.2
         },
         {
             title: "Secure",
             description: "Enterprise-grade security with proctoring and cheat detection mechanisms.",
             details: "We prioritize data integrity and fairness. Our proctoring suite includes gaze tracking, tab-switch monitoring, and identity verification to ensure the authenticity of every assessment. The interview setup process ensures all security checks are passed before the session begins.",
-            image: "/screenshots/secure.png",
+            image: "/screenshots/secure.webp",
             delay: 0.3
         },
         {
             title: "Scalable",
             description: "Microservices architecture ensuring high availability and easy scaling.",
             details: "Designed for growth. Our microservices architecture allows individual components to scale independently, ensuring reliability and performance even during peak usage periods. Whether you're interviewing 10 or 10,000 candidates, SkillScreen handles the load effortlessly.",
-            image: "/screenshots/scalable.png",
+            image: "/screenshots/scalable.webp",
             delay: 0.4
         }
     ];
@@ -139,6 +139,7 @@ export default function ProjectInfo() {
                                     src={cards[selectedId].image}
                                     alt={cards[selectedId].title}
                                     fill
+                                    sizes="(max-width: 704px) 100vw, 672px"
                                     className="object-cover"
                                     onError={(e) => {
                                         e.currentTarget.style.display = 'none';

@@ -69,7 +69,7 @@ export default function ChatPage() {
                     {message.type === 'assistant' ? (
                       <div className="w-8 h-8 rounded-full bg-[#1E1E1E] relative overflow-hidden">
                         <Image
-                          src="/logo.png"
+                          src="/logo.webp"
                           alt="IntervuAI"
                           fill
                           sizes="32px"

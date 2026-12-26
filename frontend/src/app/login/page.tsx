@@ -130,7 +130,7 @@ export default function LoginPage() {
             <Link href="/" className="flex items-center space-x-2 justify-center">
               <div className="relative w-8 h-8">
                 <Image
-                  src="/logo.png"
+                  src="/logo.webp"
                   alt="IntervuAI Logo"
                   fill
                   sizes="(max-width: 768px) 32px, (max-width: 1200px) 32px, 32px"
