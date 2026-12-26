@@ -31,7 +31,6 @@ export default function InterviewLinkPage() {
       }
 
       hasValidated.current = true;
-      console.log('🔍 Starting token validation for:', token.substring(0, 10) + '...');
 
       try {
         // Validate token with backend
@@ -45,7 +44,6 @@ export default function InterviewLinkPage() {
 
         // Store token data
         if (validation.data) {
-          console.log('✅ Token validation successful, storing data:', validation.data);
           storeInterviewToken(validation.data);
           setCandidateName(validation.data.candidateName);
           setStatus('valid');
