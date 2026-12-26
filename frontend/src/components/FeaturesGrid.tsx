@@ -80,6 +80,8 @@ export function FeaturesGrid() {
                 alt={features[0].title}
                 width={400}
                 height={400}
+                loading="lazy"
+                decoding="async"
                 initial={{
                   x: 150,
                   opacity: 0,
@@ -181,6 +183,8 @@ export function FeaturesGrid() {
                 alt={features[3].title}
                 width={400}
                 height={400}
+                loading="lazy"
+                decoding="async"
                 initial={{
                   x: 150,
                   opacity: 0,
