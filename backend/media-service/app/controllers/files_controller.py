@@ -4,10 +4,11 @@ import os
 import mimetypes
 import tempfile
 from datetime import datetime, timezone
-from flask import Blueprint, request, jsonify, send_file
+from flask import Blueprint, request, jsonify
 
 from app.services.storage_service import StorageService
 from app.utils.filename import secure_part
+from app.utils.serve import send_stored_file
 
 from db import UnitOfWork
 from app.repositories.media_repository import MediaRepository
@@ -85,15 +86,4 @@ def serve_general_file(interview_id, filename):
     guessed_ct, _ = mimetypes.guess_type(filename)
     mimetype = guessed_ct or "application/octet-stream"
 
-    try:
-        tmp_path = StorageService.download_to_temp(interview_id, filename)
-    except Exception:
-        return jsonify({"error": "file not found"}), 404
-
-    return send_file(
-        tmp_path,
-        mimetype=mimetype,
-        as_attachment=False,
-        download_name=filename,
-        conditional=True
-    )
+    return send_stored_file(interview_id, filename, mimetype)

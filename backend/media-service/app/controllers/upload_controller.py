@@ -1,16 +1,58 @@
-import os, tempfile, hashlib, time
-from flask import Blueprint, request, jsonify, send_file, current_app
+import os, hashlib, time
+from contextlib import contextmanager
+from flask import Blueprint, request, jsonify, current_app
 from sqlalchemy import text, select
 from app.services.storage_service import StorageService
 from app.repositories.media_repository import MediaRepository
 from db import UnitOfWork
 from app.db.schema import media
 from app.utils.filename import secure_part
+from app.utils.serve import send_stored_file
 from typing import Optional
 from app.utils.ids import require_uuid_str
 import app.utils.constants as CONSTANTS
 upload_bp = Blueprint("upload", __name__)
 storage_service = StorageService()
+
+
+# How long a request waits for another one that is merging the same upload.
+# Below gunicorn's 120 s worker timeout.
+LOCK_WAIT_SECONDS = 90
+LOCK_POLL_SECONDS = 0.2
+
+
+class UploadBusy(Exception):
+    pass
+
+
+def _finalizing_response():
+    """For a request whose own work is recorded and only the merge is pending."""
+    return jsonify({"status": "finalizing", "message": "Upload is still being finalized"}), 202
+
+
+@upload_bp.errorhandler(UploadBusy)
+def _upload_busy(_exc):
+    # Nothing was recorded for this request, so the client has to retry it.
+    return jsonify({"error": "Upload is busy, retry"}), 503
+
+
+@contextmanager
+def _locked_upload(interview_id, session_id):
+    """
+    A UnitOfWork whose transaction holds the lock for one recording session, so
+    chunk bookkeeping, merge, init and reset cannot interleave across workers.
+    Waiters poll without keeping a pooled connection.
+    """
+    key = f"media-upload:{str(interview_id).strip().lower()}:{session_id}"
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        with UnitOfWork() as uow:
+            if MediaRepository(uow).try_lock_upload(key):
+                yield uow
+                return
+        if time.monotonic() >= deadline:
+            raise UploadBusy()
+        time.sleep(LOCK_POLL_SECONDS)
 
 
 def _server_chunk_name(idx_zero_based: int) -> str:
@@ -42,19 +84,10 @@ def upload_init():
     if not interview_id or total_chunks is None:
         return jsonify({"error": "Missing interview_id or total_chunks"}), 400
 
-    with UnitOfWork() as uow:
+    with _locked_upload(interview_id, session_id) as uow:
         repo = MediaRepository(uow)
         # Abort any previous unfinished uploads for this session
-        uow.session.execute(
-            text("""
-                UPDATE media_files
-                   SET status='aborted', updated_at=NOW()
-                 WHERE interview_id = :iid
-                   AND session_id = CAST(:sid AS uuid)
-                   AND status != 'completed'
-            """),
-            {"iid": interview_id, "sid": session_id}
-        )
+        repo.abort_unfinished(interview_id, session_id)
 
         # Create a fresh upload entry
         media_id = repo.create_recording_video(
@@ -96,24 +129,41 @@ def upload_chunk():
 
     try:
         # Save chunk
-        storage_service.save_chunk(
+        chunk = file.read()
+        saved = storage_service.save_chunk(
             interview_id=interview_id,
             blob_name=blob_name,
             chunk_index=chunk_index,
-            data=file.read()
+            data=chunk,
+            session_id=session_id,
         )
 
-        status = _update_upload_status(interview_id, session_id, chunk_index, total_chunks)
-        
+        status = _update_upload_status(
+            interview_id, session_id, chunk_index, total_chunks,
+            hashlib.md5(chunk, usedforsecurity=False).hexdigest()
+        )
+
+        if status.get("status") == "completed":
+            # A retry of a chunk that is already part of the merged file.
+            storage_service.delete_chunks([saved])
+            return _completed_response(status)
+
         received = set(status.get("received_indices") or [])
         expected_total = status.get("expected_total") or total_chunks
 
         # Merge when all chunks received
-        if expected_total and len(received) == expected_total:
-            return _finalize_upload_process(
-                interview_id, session_id, blob_name, expected_total, status.get("id")
-            )
+        if expected_total and all(i in received for i in range(expected_total)):
+            try:
+                record, _ = _finalize_upload_process(
+                    interview_id, session_id, blob_name, expected_total, status.get("id")
+                )
+            except UploadBusy:
+                return _finalizing_response()
+            if record.get("status") == "completed":
+                return _completed_response(record)
 
+    except UploadBusy:
+        raise
     except Exception as e:
         current_app.logger.exception("upload_chunk failed")
         return jsonify({"error": str(e)}), 500
@@ -126,58 +176,72 @@ def upload_chunk():
     }), 200
 
 
-def _update_upload_status(interview_id, session_id, chunk_index, total_chunks):
-    with UnitOfWork() as uow:
+def _update_upload_status(interview_id, session_id, chunk_index, total_chunks, digest):
+    with _locked_upload(interview_id, session_id) as uow:
         repo = MediaRepository(uow)
         status = repo.get_latest_active_record(interview_id, session_id)
         if not status:
+            latest = repo.get_latest_upload(interview_id, session_id, include_unsessioned=True)
+            if (latest and latest.get("status") == "completed"
+                    and (latest.get("metadata") or {}).get(f"chunk_md5_{chunk_index}") == digest):
+                return repo.get_upload_by_id(latest["id"])
             repo.create_recording_video(interview_id, session_id, expected_total=total_chunks)
-            uow.session.commit()
             status = repo.get_latest_active_record(interview_id, session_id)
 
         record_id = status.get("id")
-        repo.mark_chunk_received_by_id(record_id, chunk_index, total_chunks)
+        repo.mark_chunk_received_by_id(record_id, chunk_index, total_chunks, digest)
         status = repo.get_latest_active_record(interview_id, session_id)
         uow.session.commit()
         return status
 
 
 def _finalize_upload_process(interview_id, session_id, blob_name, expected_total, record_id):
-    current_app.logger.info(
-        "All chunks received and merging started.",
-        extra={
-            "expected_total": expected_total,
-            "interview_id": str(interview_id),
-            "session_id": str(session_id),
-        },
-    )
-    final_path, final_uri = storage_service.merge_chunks(interview_id, blob_name, expected_total)
+    """
+    Merge and record the result exactly once. Returns (record, merged_here):
+    whoever loses the race gets the winner's 'completed' row. On failure the row
+    stays 'uploading' and the chunks stay, so the call can be retried.
+    """
+    with _locked_upload(interview_id, session_id) as uow:
+        repo = MediaRepository(uow)
+        record = repo.get_upload_by_id(record_id)
+        if not record or record.get("status") != "uploading":
+            return record or {}, False
 
-    checksum = size = None
-    if final_path and os.path.exists(final_path):
-        size = os.path.getsize(final_path)
-        with open(final_path, "rb") as f:
-            file_data = f.read()
-            checksum = hashlib.sha256(file_data).hexdigest()
+        current_app.logger.info(
+            "All chunks received and merging started.",
+            extra={
+                "expected_total": expected_total,
+                "interview_id": str(interview_id),
+                "session_id": str(session_id),
+            },
+        )
+        merged = storage_service.merge_chunks(interview_id, blob_name, expected_total, session_id=session_id)
 
-    with UnitOfWork() as uow2:
-        repo2 = MediaRepository(uow2)
-        repo2.finalize_upload_by_id(
+        repo.finalize_upload_by_id(
             record_id=record_id,
-            storage_uri=final_uri,
-            file_size=size,
-            checksum=checksum,
-            blob_name=blob_name.replace(".webm", ".mp4"),
+            storage_uri=merged.uri,
+            file_size=merged.size,
+            checksum=merged.checksum,
+            blob_name=blob_name.replace(".webm", "_merged.mp4"),
             file_type="video",
             mime_type=CONSTANTS.VIDEO_WEBM_FORMAT
         )
-        uow2.session.commit()
+        record = repo.get_upload_by_id(record_id)
+        uow.session.commit()
 
+    try:
+        storage_service.delete_chunks(merged.sources)
+    except Exception:
+        current_app.logger.warning("Chunk cleanup failed", exc_info=True)
+    return record, True
+
+
+def _completed_response(record):
     return jsonify({
         "status": "completed",
-        "storage_uri": final_uri,
-        "file_size": size,
-        "checksum": checksum,
+        "storage_uri": record.get("storage_uri"),
+        "file_size": record.get("file_size"),
+        "checksum": record.get("checksum"),
     }), 200
 
 
@@ -196,24 +260,15 @@ def reset_chunks():
     if not interview_id:
         return jsonify({"error": CONSTANTS.ERROR_MISSING_INTERVIEW_ID}), 400
 
-    try:
-        storage_service.delete_folder(f"videos/{interview_id}/chunks")
-    except Exception:
-        current_app.logger.warning("reset_chunks: storage cleanup failed", exc_info=True)
+    with _locked_upload(interview_id, session_id) as uow:
+        try:
+            storage_service.reset_chunks(interview_id, session_id)
+        except Exception:
+            current_app.logger.warning("reset_chunks: storage cleanup failed", exc_info=True)
 
-    with UnitOfWork() as uow:
         repo = MediaRepository(uow)
         # Abort all old unfinished uploads
-        uow.session.execute(
-            text("""
-                UPDATE media_files
-                   SET status='aborted', updated_at=NOW()
-                 WHERE interview_id = :iid
-                   AND session_id = CAST(:sid AS uuid)
-                   AND status != 'completed'
-            """),
-            {"iid": interview_id, "sid": session_id}
-        )
+        repo.abort_unfinished(interview_id, session_id)
         # Create new active upload record
         repo.create_recording_video(interview_id, session_id, expected_total=None)
         uow.session.commit()
@@ -234,6 +289,14 @@ def finalize_upload():
         return jsonify({"error": str(exc)}), 400
     if not interview_id:
         return jsonify({"error": CONSTANTS.ERROR_MISSING_INTERVIEW_ID}), 400
+    total_chunks = data.get("total_chunks")
+    if total_chunks is not None:
+        try:
+            total_chunks = int(total_chunks)
+        except (TypeError, ValueError):
+            total_chunks = 0
+        if total_chunks < 1:
+            return jsonify({"error": "total_chunks must be a positive integer"}), 400
 
     with UnitOfWork() as uow:
         repo = MediaRepository(uow)
@@ -258,50 +321,34 @@ def finalize_upload():
             }), 400
 
         received = set(status.get("received_indices") or [])
-        expected_total = status.get("expected_total") or len(received)
+        expected_total = (total_chunks or status.get("expected_total")
+                          or max(received, default=0) + 1)
         missing = [i for i in range(expected_total) if i not in received]
-        
+
         if missing:
             return jsonify({"error": "Missing chunks", "missing": missing}), 409
 
-        data = f"{interview_id}{session_id}{time.time()}".encode()
-        short_hash = hashlib.sha256(data).hexdigest()[:8]
-        blob_name = f"{interview_id}_{short_hash}_recording.webm"
+    data = f"{interview_id}{session_id}{time.time()}".encode()
+    short_hash = hashlib.sha256(data).hexdigest()[:8]
+    blob_name = f"{interview_id}_{short_hash}_recording.webm"
 
-        try:
-            final_path, final_uri = storage_service.merge_chunks(interview_id, blob_name, expected_total)
-        except Exception as e:
-            current_app.logger.exception("Merge failed during finalize_upload")
-            return jsonify({"error": f"Merge failed: {str(e)}"}), 500
+    try:
+        record, merged_here = _finalize_upload_process(
+            interview_id, session_id, blob_name, expected_total, record_id)
+    except UploadBusy:
+        return _finalizing_response()
+    except Exception as e:
+        current_app.logger.exception("Merge failed during finalize_upload")
+        return jsonify({"error": f"Merge failed: {str(e)}"}), 500
 
-        checksum = size = None
-        if final_path and os.path.exists(final_path):
-            try:
-                size = os.path.getsize(final_path)
-                with open(final_path, "rb") as f:
-                    checksum = hashlib.sha256(f.read()).hexdigest()
-            except Exception as e:
-                current_app.logger.warning(f"Checksum failed: {e}")
+    # Someone else finalized it while we waited for the lock.
+    if not merged_here:
+        if record.get("status") == "completed":
+            with UnitOfWork() as uow:
+                return _handle_completed_upload(uow, record_id, interview_id)
+        return jsonify({"error": "Upload was aborted", "found_record_status": record.get("status")}), 400
 
-        with UnitOfWork() as uow2:
-            repo2 = MediaRepository(uow2)
-            repo2.finalize_upload_by_id(
-                record_id=record_id,
-                storage_uri=final_uri,
-                file_size=size,
-                checksum=checksum,
-                blob_name=blob_name.replace(".webm", "_merged.mp4"),
-                file_type="video",
-                mime_type=CONSTANTS.VIDEO_WEBM_FORMAT
-            )
-            uow2.session.commit()
-
-        return jsonify({
-            "status": "completed",
-            "storage_uri": final_uri,
-            "file_size": size,
-            "checksum": checksum
-        }), 200
+    return _completed_response(record)
 
 
 def _find_active_or_latest_record(repo, uow, interview_id, session_id):
@@ -310,40 +357,14 @@ def _find_active_or_latest_record(repo, uow, interview_id, session_id):
         return status
         
     current_app.logger.info(f"finalize_upload: No active upload found, checking for any record with interview_id={interview_id}")
-    
-    # Try with session_id
+
+    # Try with session_id, then without
     if session_id:
-        any_record = uow.session.execute(
-            text("""
-                SELECT id, status, session_id::text, created_at, received_indices, expected_total
-                FROM media_files
-                WHERE interview_id = CAST(:iid AS uuid)
-                AND session_id = CAST(:sid AS uuid)
-                ORDER BY created_at DESC
-                LIMIT 1
-            """),
-            {"iid": interview_id, "sid": session_id}
-        ).fetchone()
-        
+        any_record = repo.get_latest_upload(interview_id, session_id)
         if any_record:
-            return dict(any_record._mapping)
-            
-    # Try without session_id
-    any_record = uow.session.execute(
-        text("""
-            SELECT id, status, session_id::text, created_at, received_indices, expected_total
-            FROM media_files
-            WHERE interview_id = CAST(:iid AS uuid)
-            ORDER BY created_at DESC
-            LIMIT 1
-        """),
-        {"iid": interview_id}
-    ).fetchone()
-    
-    if any_record:
-        return dict(any_record._mapping)
-        
-    return None
+            return any_record
+
+    return repo.get_latest_upload(interview_id)
 
 
 def _handle_no_record_found(uow, interview_id, session_id):
@@ -362,20 +383,13 @@ def _handle_no_record_found(uow, interview_id, session_id):
 
 
 def _handle_completed_upload(uow, record_id, interview_id):
-    completed_record = uow.session.execute(
-        text("""
-            SELECT id, storage_uri, file_size, checksum, blob_name
-            FROM media_files
-            WHERE id = CAST(:rid AS uuid)
-        """),
-        {"rid": record_id}
-    ).fetchone()
-    
+    completed_record = MediaRepository(uow).get_upload_by_id(record_id)
+
     if not completed_record:
         return jsonify({"error": "Record not found"}), 404
-        
-    storage_uri = completed_record[1]
-    blob_name = completed_record[4]
+
+    storage_uri = completed_record["storage_uri"]
+    blob_name = completed_record["blob_name"]
     file_path = _extract_file_path(storage_uri, blob_name, interview_id)
     
     return jsonify({
@@ -383,8 +397,8 @@ def _handle_completed_upload(uow, record_id, interview_id):
         "already_finalized": True,
         "file": file_path or storage_uri,
         "storage_uri": storage_uri,
-        "file_size": completed_record[2],
-        "checksum": completed_record[3],
+        "file_size": completed_record["file_size"],
+        "checksum": completed_record["checksum"],
         "blob_name": blob_name,
         "interview_id": interview_id,
         "message": "Upload was already finalized"
@@ -423,13 +437,9 @@ def _extract_file_path(storage_uri, blob_name, interview_id):
 def serve_video(interview_id, filename):
     interview_id = secure_part(interview_id)
     filename = secure_part(filename)
-    try:
-        tmp_path = storage_service.download_to_temp(interview_id, filename)
-    except Exception:
-        return jsonify({"error": "file not found"}), 404
     ext = os.path.splitext(filename)[1].lower()
     mimetype = "video/mp4" if ext == ".mp4" else CONSTANTS.VIDEO_WEBM_FORMAT
-    return send_file(tmp_path, mimetype=mimetype, as_attachment=False, download_name=filename, conditional=True)
+    return send_stored_file(interview_id, filename, mimetype)
 
 
 @upload_bp.route("/chunks/status", methods=["GET"])

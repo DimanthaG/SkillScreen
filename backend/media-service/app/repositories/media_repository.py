@@ -387,16 +387,68 @@ class MediaRepository:
             return dict(result) if result else None
 
 
-    def mark_chunk_received_by_id(self, record_id, idx, expected_total=None):
+    def mark_chunk_received_by_id(self, record_id, idx, expected_total=None, digest=None):
+        """Idempotent: a retried chunk is not appended twice."""
         self.session.execute(
             text("""
                 UPDATE media_files
-                SET received_indices = array_append(received_indices, :idx),
+                SET received_indices = CASE
+                        WHEN :idx = ANY(COALESCE(received_indices, '{}')) THEN received_indices
+                        ELSE array_append(received_indices, :idx)
+                    END,
                     expected_total = COALESCE(:expected_total, expected_total),
+                    metadata = COALESCE(CAST(metadata AS jsonb), CAST('{}' AS jsonb))
+                        || jsonb_build_object(CAST(:key AS text), CAST(:digest AS text)),
                     updated_at = NOW()
                 WHERE id = CAST(:rid AS uuid)
             """),
-            {"idx": idx, "expected_total": expected_total, "rid": record_id}
+            {"idx": idx, "expected_total": expected_total, "rid": record_id,
+             "key": f"chunk_md5_{idx}", "digest": digest}
+        )
+
+    # -----------------------------------------------------
+    # Upload coordination
+    # -----------------------------------------------------
+    def try_lock_upload(self, key: str) -> bool:
+        """Advisory lock held until this transaction ends (also if the worker dies)."""
+        return self.session.execute(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
+        ).scalar()
+
+    def get_upload_by_id(self, record_id) -> Optional[Dict[str, Any]]:
+        row = self.session.execute(text("""
+            SELECT id, status, expected_total, received_indices,
+                   storage_uri, file_size, checksum, blob_name
+              FROM media_files
+             WHERE id = CAST(:rid AS uuid)
+        """), {"rid": str(record_id)}).mappings().first()
+        return dict(row) if row else None
+
+    def get_latest_upload(self, interview_id, session_id=None,
+                          include_unsessioned=False) -> Optional[Dict[str, Any]]:
+        """Latest record of any status, for the session or else for the whole interview."""
+        row = self.session.execute(text("""
+            SELECT id, status, expected_total, received_indices, metadata
+              FROM media_files
+             WHERE interview_id = CAST(:iid AS uuid)
+               AND (CAST(:sid AS uuid) IS NULL OR session_id = CAST(:sid AS uuid)
+                    OR (:unsessioned AND session_id IS NULL))
+             ORDER BY created_at DESC
+             LIMIT 1
+        """), {"iid": interview_id, "sid": session_id,
+               "unsessioned": include_unsessioned}).mappings().first()
+        return dict(row) if row else None
+
+    def abort_unfinished(self, interview_id, session_id):
+        self.session.execute(
+            text("""
+                UPDATE media_files
+                   SET status='aborted', updated_at=NOW()
+                 WHERE interview_id = :iid
+                   AND session_id = CAST(:sid AS uuid)
+                   AND status != 'completed'
+            """),
+            {"iid": interview_id, "sid": session_id}
         )
 
 
