@@ -4,10 +4,13 @@ import os
 from sqlalchemy import create_engine, text
 
 # Database connection
-DB_URL = "postgresql://intervuai:LOYALlist_2025@skillscreen-postgres.postgres.database.azure.com:5432/skillscreen_database?sslmode=require"
+DB_URL = os.getenv("DATABASE_URL")
 ORCHESTRATION_URL = "http://localhost:8004"  # Assuming orchestration service runs on 8004 locally or via port forward
 
 def get_latest_interview_id():
+    if not DB_URL:
+        print("DATABASE_URL is not set")
+        return None
     try:
         engine = create_engine(DB_URL)
         with engine.connect() as conn:
@@ -16,7 +19,7 @@ def get_latest_interview_id():
             if row:
                 return str(row[0])
     except Exception as e:
-        print(f"Error fetching interview ID: {e}")
+        print(f"Error fetching interview ID: {type(e).__name__}")
     return None
 
 def test_next_question(interview_id, response_text, question_number):
