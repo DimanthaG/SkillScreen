@@ -1,7 +1,13 @@
 from pyannote.audio import Pipeline
 from config import settings, logger
 from typing import Dict, List, Optional
+from services.model_registry import get_model
+import os
+import threading
 import torch
+
+# pyannote does not document Pipeline as thread-safe and one instance is shared
+_inference_lock = threading.Lock()
 
 
 class DiarizationService:
@@ -11,34 +17,40 @@ class DiarizationService:
         self.pipeline = None
     
     def load_pipeline(self):
-        """Load pyannote diarization pipeline"""
+        """Load pyannote diarization pipeline (shared by every instance in the process)"""
         if self.pipeline is None:
             if not settings.HUGGINGFACE_TOKEN:
                 raise ValueError("HUGGINGFACE_TOKEN not set in environment")
             
-            logger.info("Loading pyannote diarization pipeline...")
-            try:
-                # Set HuggingFace token as environment variable
-                import os
-                os.environ["HF_TOKEN"] = settings.HUGGINGFACE_TOKEN
+            self.pipeline = get_model(
+                ("diarization", settings.WHISPER_DEVICE), self._build_pipeline
+            )
+    
+    def _build_pipeline(self):
+        logger.info("Loading pyannote diarization pipeline...")
+        try:
+            # Set HuggingFace token as environment variable
+            os.environ["HF_TOKEN"] = settings.HUGGINGFACE_TOKEN
+            
+            # Load pipeline - use older version 3.0 for compatibility
+            pipeline = Pipeline.from_pretrained(
+                "pyannote/speaker-diarization-3.0",  # Changed from 3.1
+                use_auth_token=settings.HUGGINGFACE_TOKEN  # Explicitly pass token
+            )
+            
+            # Set device
+            if pipeline:  # Check if loaded successfully
+                device = torch.device(settings.WHISPER_DEVICE)
+                pipeline.to(device)
+                logger.info("Diarization pipeline loaded successfully")
+            else:
+                raise RuntimeError("Pipeline failed to load")
+            
+            return pipeline
                 
-                # Load pipeline - use older version 3.0 for compatibility
-                self.pipeline = Pipeline.from_pretrained(
-                    "pyannote/speaker-diarization-3.0",  # Changed from 3.1
-                    use_auth_token=settings.HUGGINGFACE_TOKEN  # Explicitly pass token
-                )
-                
-                # Set device
-                if self.pipeline:  # Check if loaded successfully
-                    device = torch.device(settings.WHISPER_DEVICE)
-                    self.pipeline.to(device)
-                    logger.info("Diarization pipeline loaded successfully")
-                else:
-                    raise RuntimeError("Pipeline failed to load")
-                    
-            except Exception as e:
-                logger.error(f"Failed to load diarization pipeline: {str(e)}")
-                raise
+        except Exception as e:
+            logger.error(f"Failed to load diarization pipeline: {str(e)}")
+            raise
     
     def diarize(self, audio_path: str) -> Dict:
         """
@@ -57,7 +69,8 @@ class DiarizationService:
             logger.info(f"Running diarization on: {audio_path}")
             
             # Run diarization
-            diarization = self.pipeline(audio_path)
+            with _inference_lock:
+                diarization = self.pipeline(audio_path)
             
             # Extract speaker segments
             speakers = set()

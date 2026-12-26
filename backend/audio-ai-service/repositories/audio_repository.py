@@ -269,7 +269,7 @@ class AudioRepository(BaseRepository):
         if not media_file:
             return 0
         
-        metadata = media_file.get('metadata', {})
+        metadata = media_file.get('metadata') or {}  # column is nullable
         retry_count = metadata.get('retry_count', 0) + 1
         
         self.update_media_file_status(

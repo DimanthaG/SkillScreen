@@ -27,6 +27,7 @@ class AudioExtractor:
             
             # Create temp file for audio
             audio_path = create_temp_file(suffix=".wav")
+            self.extracted_files.append(audio_path)  # so cleanup() also removes partial output
             
             logger.info(f"Extracting audio from {video_path}")
             logger.info(f"Output audio path: {audio_path}")
@@ -54,7 +55,6 @@ class AudioExtractor:
             audio_size = get_file_size_mb(audio_path)
             logger.info(f"Audio extracted successfully: {audio_size:.2f}MB")
             
-            self.extracted_files.append(audio_path)
             return audio_path, None
             
         except ffmpeg.Error as e:

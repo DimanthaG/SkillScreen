@@ -22,7 +22,7 @@ def main():
     logger.info("=" * 60)
     
     # Check if polling is enabled
-    if not getattr(settings, 'POLLING_ENABLED', True):
+    if not getattr(settings, 'POLLING_ENABLED', False):
         logger.warning("⚠️ Polling is disabled in settings. Exiting.")
         return
     
@@ -33,7 +33,6 @@ def main():
     logger.info("Configuration:")
     logger.info(f"  - Polling Interval: {interval}s ({interval/3600:.1f} hours)")
     logger.info(f"  - Batch Size: {batch_size} files")
-    logger.info(f"  - Database: {settings.DATABASE_URL[:50]}...")
     logger.info("")
     
     # Create polling service

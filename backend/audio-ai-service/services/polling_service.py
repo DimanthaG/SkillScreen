@@ -92,7 +92,7 @@ class PollingService:
             # Get pending files from database (SYNCHRONOUS)
             with UnitOfWork() as uow:
                 repo = AudioRepository(uow)
-                pending_files = repo.get_unprocessed_media_files(limit=self.batch_size)
+                pending_files = repo.get_pending_media_files_for_polling(limit=self.batch_size)
             
             if not pending_files:
                 logger.info("📭 No pending files to process")
@@ -205,14 +205,12 @@ class PollingService:
             return False
 
         try:
-            # Step 4: Mark as completed with checksum
-            # Use timestamp-based checksum since we don't have local file
-            checksum = f"completed_{int(time.time())}"
+            # Step 4: Mark as completed
             with UnitOfWork() as uow:
                 repo = AudioRepository(uow)
-                repo.mark_processing_completed(media_file_id, checksum)
+                repo.mark_processing_completed(media_file_id)
 
-            logger.info(f"✅ Processing completed successfully (checksum: {checksum})")
+            logger.info("✅ Processing completed successfully")
             return True
 
         except (OSError, RuntimeError) as e:
@@ -342,8 +340,8 @@ class PollingService:
                         for idx, change in enumerate(speaker_changes, 1):
                             # Each speaker change gets an evidence clip
                             timestamp_sec = change.get('timestamp', 0)
-                            from_speaker = change.get('from', 'unknown')
-                            to_speaker = change.get('to', 'unknown')
+                            from_speaker = change.get('from_speaker', 'unknown')
+                            to_speaker = change.get('to_speaker', 'unknown')
                             
                             # Create 5-second clip around the speaker change
                             clip_start_ms = max(0, int((timestamp_sec - 2) * 1000))
@@ -395,8 +393,14 @@ class PollingService:
             with UnitOfWork() as uow:
                 repo = AudioRepository(uow)
                 
-                # Mark checksum as 'failed'
-                repo.mark_processing_completed(media_file_id, f"failed:{error_message[:200]}")
+                # The polling query retries failed files while retry_count < 3
+                media_file = repo.get_media_file_by_id(media_file_id)
+                metadata = (media_file or {}).get('metadata') or {}
+                repo.mark_processing_failed(
+                    media_file_id,
+                    error_message[:200],
+                    metadata.get('retry_count', 0) + 1
+                )
                 
                 # Save error analysis if we have interview info
                 if interview_id:

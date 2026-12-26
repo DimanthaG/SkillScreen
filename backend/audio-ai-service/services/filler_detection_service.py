@@ -1,5 +1,5 @@
 import re
-from typing import Dict, List
+from typing import Dict, List, Optional
 from config import logger
 import librosa
 import numpy as np
@@ -67,7 +67,8 @@ class FillerDetectionService:
             'total_fillers': total_fillers
         }
     
-    def detect_acoustic_fillers(self, audio_path: str, word_timestamps: List[Dict]) -> Dict:
+    def detect_acoustic_fillers(self, audio_path: str, word_timestamps: List[Dict],
+                                audio: Optional[np.ndarray] = None) -> Dict:
         """
         Detect acoustic fillers (um, uh, er, ah) from audio gaps between words
         
@@ -79,6 +80,7 @@ class FillerDetectionService:
         Args:
             audio_path: Path to audio file
             word_timestamps: Word timestamps from transcription
+            audio: audio_path already decoded at 16 kHz, to avoid loading it again
         
         Returns:
             Dictionary with acoustic filler detection results
@@ -87,7 +89,9 @@ class FillerDetectionService:
             logger.info("Starting acoustic filler detection...")
             
             # Load audio
-            audio, sr = librosa.load(audio_path, sr=16000)
+            sr = 16000
+            if audio is None:
+                audio, sr = librosa.load(audio_path, sr=sr)
             
             # Calculate RMS energy for voice activity detection
             frame_length = int(0.025 * sr)  # 25ms frames
@@ -167,7 +171,7 @@ class FillerDetectionService:
             }
     
     def detect_combined(self, audio_path: str, word_timestamps: List[Dict], 
-                       duration: float) -> Dict:
+                       duration: float, audio: Optional[np.ndarray] = None) -> Dict:
         """
         Detect both linguistic and acoustic fillers
         
@@ -175,6 +179,7 @@ class FillerDetectionService:
             audio_path: Path to audio file
             word_timestamps: Word timestamps from transcription
             duration: Audio duration in seconds
+            audio: audio_path already decoded at 16 kHz, if the caller has it
         
         Returns:
             Combined filler analysis
@@ -183,7 +188,7 @@ class FillerDetectionService:
         linguistic_result = self.detect_from_words(word_timestamps)
         
         # Acoustic fillers from audio analysis
-        acoustic_result = self.detect_acoustic_fillers(audio_path, word_timestamps)
+        acoustic_result = self.detect_acoustic_fillers(audio_path, word_timestamps, audio=audio)
         
         # Combined totals
         linguistic_count = linguistic_result["total_fillers"]

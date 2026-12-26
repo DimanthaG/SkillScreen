@@ -1,6 +1,8 @@
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from services.streaming_transcriber import StreamingTranscriber
 from config import logger
+from functools import partial
+import asyncio
 import json
 import base64
 
@@ -17,8 +19,11 @@ async def _handle_start_message(websocket: WebSocket, data: dict):
 
     logger.info(f"Starting streaming session: {session_id}")
 
-    # Create transcriber
-    transcriber = StreamingTranscriber(model_size=model)
+    # Create transcriber (off the event loop: the first one loads the model)
+    loop = asyncio.get_running_loop()
+    transcriber = await loop.run_in_executor(
+        None, partial(StreamingTranscriber, model_size=model)
+    )
     active_sessions[session_id] = transcriber
 
     await websocket.send_json({
