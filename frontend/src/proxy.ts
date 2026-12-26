@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
-// Middleware for subdomain routing
+// Proxy (formerly middleware) for subdomain routing
 import type { NextRequest } from 'next/server';
 
-export function middleware(request: NextRequest) {
+export function proxy(request: NextRequest) {
     const hostname = request.headers.get('host');
     const { pathname } = request.nextUrl;
 

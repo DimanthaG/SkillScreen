@@ -9,7 +9,7 @@ interface DaisyWaveProps {
 
 export function DaisyWave({ className, style }: DaisyWaveProps) {
     const canvasRef = useRef<HTMLCanvasElement>(null);
-    const animationRef = useRef<number>();
+    const animationRef = useRef<number>(undefined);
 
     useEffect(() => {
         const canvas = canvasRef.current;
