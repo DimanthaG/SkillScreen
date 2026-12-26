@@ -23,6 +23,13 @@ class LLMService:
         self.max_tokens = settings.llm_max_tokens
         self.temperature = settings.llm_temperature
     
+    def _token_options(self, answer_tokens: int) -> Dict:
+        """Token limit for an answer. gpt-oss models also spend it on reasoning."""
+        if self.model.startswith("openai/gpt-oss"):
+            # extra_body: this groq SDK version has no reasoning_effort argument
+            return {"max_tokens": answer_tokens + 1500, "extra_body": {"reasoning_effort": "low"}}
+        return {"max_tokens": answer_tokens}
+    
     def determine_weights_from_job_description(
         self, 
         job_description: str,
@@ -112,7 +119,7 @@ Ensure weights sum to exactly 1.0.
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=self.temperature,
-                max_tokens=500
+                **self._token_options(500)
             )
             
             response_text = response.choices[0].message.content.strip()
@@ -367,7 +374,7 @@ DO NOT include the recommendation field - it has already been determined as "{ru
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=self.temperature,
-                max_tokens=800
+                **self._token_options(800)
             )
             
             response_text = response.choices[0].message.content.strip()
