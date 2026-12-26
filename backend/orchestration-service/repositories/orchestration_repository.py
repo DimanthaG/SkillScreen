@@ -89,9 +89,11 @@ class OrchestrationRepository(BaseRepository):
             return dict(result._mapping)
         return None
     
-    def get_interview_by_id(self, interview_id: str) -> Optional[Dict]:
-        """Get interview data by ID"""
+    def get_interview_by_id(self, interview_id: str, for_update: bool = False) -> Optional[Dict]:
+        """Get interview data by ID, optionally locking the row until commit"""
         query = select(interviews_table).where(interviews_table.c.id == interview_id)
+        if for_update:
+            query = query.with_for_update()
         result = self.session.execute(query).fetchone()
         if result:
             return dict(result._mapping)
