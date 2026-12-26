@@ -44,7 +44,7 @@ class Settings(BaseSettings):
     # Polling Configuration
     POLLING_INTERVAL_SECONDS: int = 3600  # 1 hour default
     POLLING_BATCH_SIZE: int = 10
-    POLLING_ENABLED: bool = True
+    POLLING_ENABLED: bool = False  # processes the whole backlog, without locking
 
 
     
