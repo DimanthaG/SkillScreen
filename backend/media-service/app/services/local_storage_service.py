@@ -1,6 +1,8 @@
-import os, shutil, tempfile
-from typing import Tuple, List
+import hashlib, os, shutil, tempfile
+from typing import List, Optional
 from flask import current_app
+
+from app.services.stored_files import MergedFile
 
 
 class LocalStorageService:
@@ -22,31 +24,74 @@ class LocalStorageService:
     # Chunk save/merge
     # ----------------------------------------------------------
     @staticmethod
-    def save_chunk(interview_id: str, blob_name: str, chunk_index: int, data: bytes) -> str:
+    def chunks_folder(interview_id: str, session_id: Optional[str] = None) -> str:
         folder = os.path.join(LocalStorageService.interview_folder(interview_id), "chunks")
+        return os.path.join(folder, session_id) if session_id else folder
+
+    @staticmethod
+    def save_chunk(interview_id: str, blob_name: str, chunk_index: int, data: bytes,
+                   session_id: Optional[str] = None) -> str:
+        folder = LocalStorageService.chunks_folder(interview_id, session_id)
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, f"chunk_{chunk_index:05d}.webm")
-        with open(path, "wb") as f:
+        # Rename into place so a retried upload never exposes a half-written chunk.
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
             f.write(data)
+        os.replace(f.name, path)
         return path
 
     @staticmethod
-    def merge_chunks(interview_id: str, blob_name: str, total_chunks: int) -> Tuple[str, str]:
+    def merge_chunks(interview_id: str, blob_name: str, total_chunks: int,
+                     session_id: Optional[str] = None) -> MergedFile:
         folder = LocalStorageService.interview_folder(interview_id)
-        chunks_dir = os.path.join(folder, "chunks")
         final_local = os.path.join(folder, os.path.basename(blob_name).replace(".webm", "_merged.mp4"))
-        with open(final_local, "wb") as merged:
-            for i in range(total_chunks):
-                chunk_path = os.path.join(chunks_dir, f"chunk_{i:05d}.webm")
-                with open(chunk_path, "rb") as c:
-                    merged.write(c.read())
-        # cleanup
-        shutil.rmtree(chunks_dir, ignore_errors=True)
-        return final_local, final_local  # local path = uri for local
+        digest = hashlib.sha256()
+        size = 0
+        sources = []
+        try:
+            with open(final_local, "wb") as merged:
+                for i in range(total_chunks):
+                    name = f"chunk_{i:05d}.webm"
+                    path = os.path.join(LocalStorageService.chunks_folder(interview_id, session_id), name)
+                    if not os.path.exists(path):  # uploaded before chunks were namespaced by session
+                        path = os.path.join(LocalStorageService.chunks_folder(interview_id), name)
+                    with open(path, "rb") as c:
+                        data = c.read()
+                    merged.write(data)
+                    digest.update(data)
+                    size += len(data)
+                    sources.append(path)
+        except BaseException:
+            os.remove(final_local)
+            raise
+        return MergedFile(final_local, size, digest.hexdigest(), sources)  # local path = uri for local
 
     # ----------------------------------------------------------
     # Deletion / listing
     # ----------------------------------------------------------
+    @staticmethod
+    def delete_chunks(paths: list) -> None:
+        folders = set()
+        for path in paths:
+            folders.add(os.path.dirname(path))
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        for folder in sorted(folders, key=len, reverse=True):
+            try:
+                os.rmdir(folder)  # only succeeds once empty
+            except OSError:
+                pass
+
+    @staticmethod
+    def reset_chunks(interview_id: str, session_id: str) -> None:
+        shutil.rmtree(LocalStorageService.chunks_folder(interview_id, session_id), ignore_errors=True)
+        legacy = LocalStorageService.chunks_folder(interview_id)
+        if os.path.isdir(legacy):
+            LocalStorageService.delete_chunks(
+                [os.path.join(legacy, f) for f in os.listdir(legacy) if f.startswith("chunk_")])
+
     @staticmethod
     def delete_folder(prefix: str) -> None:
         base = LocalStorageService.base_folder()
@@ -87,13 +132,12 @@ class LocalStorageService:
     # Download/upload helpers
     # ----------------------------------------------------------
     @staticmethod
-    def download_to_temp(interview_id: str, filename: str) -> str:
-        src = os.path.join(LocalStorageService.interview_folder(interview_id), filename)
-        if not os.path.exists(src):
+    def open_file(interview_id: str, filename: str) -> str:
+        """Absolute path of a stored file (send_file would resolve a relative one against the app)."""
+        src = os.path.abspath(os.path.join(LocalStorageService.interview_folder(interview_id), filename))
+        if not os.path.isfile(src):
             raise FileNotFoundError(filename)
-        tmp = tempfile.NamedTemporaryFile(delete=False)
-        shutil.copy2(src, tmp.name)
-        return tmp.name
+        return src
 
     @staticmethod
     def upload_from_path(interview_id: str, local_path: str, dest_filename: str, content_type: str) -> str:

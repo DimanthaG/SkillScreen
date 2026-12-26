@@ -1,10 +1,11 @@
 """Storage service implementation that routes to either Azure or local storage."""
 
 import os
-from typing import List, Optional, Tuple
+from typing import List, Optional, Union
 from flask import current_app
 from app.services.azure_storage_service import AzureStorageService as _Cloud
 from app.services.local_storage_service import LocalStorageService
+from app.services.stored_files import MergedFile, StoredBlob
 
 def _use_azure() -> bool:
     """Determine backend from Flask config."""
@@ -30,25 +31,35 @@ class StorageService:
     # 🧩 Chunked upload helpers
     # -------------------------------------------------------------------
     @staticmethod
-    def save_chunk(interview_id: str, blob_name: str, chunk_index: int, data: bytes) -> str:
-        """Save a single chunk to backend under videos/<interview_id>/chunks/."""
-        if _use_azure():
-            return _Cloud.save_chunk(interview_id, blob_name, chunk_index, data)
-        return LocalStorageService.save_chunk(interview_id, blob_name, chunk_index, data)
+    def save_chunk(interview_id: str, blob_name: str, chunk_index: int, data: bytes,
+                   session_id: Optional[str] = None) -> str:
+        """Save a single chunk to backend under videos/<interview_id>/chunks/<session_id>/."""
+        backend = _Cloud if _use_azure() else LocalStorageService
+        return backend.save_chunk(interview_id, blob_name, chunk_index, data, session_id)
 
     @staticmethod
-    def merge_chunks(interview_id: str, blob_name: str, total_chunks: int) -> Tuple[str, str]:
+    def merge_chunks(interview_id: str, blob_name: str, total_chunks: int,
+                     session_id: Optional[str] = None) -> MergedFile:
         """
-        Merge all chunks and return (final_path, final_uri).
-        The final merged file is stored under videos/<interview_id>/<final_filename>.
+        Merge all chunks, in index order, into videos/<interview_id>/<final_filename>.
+        Call delete_chunks(result.sources) once the result has been recorded.
         """
-        if _use_azure():
-            return _Cloud.merge_chunks(interview_id, blob_name, total_chunks)
-        return LocalStorageService.merge_chunks(interview_id, blob_name, total_chunks)
+        backend = _Cloud if _use_azure() else LocalStorageService
+        return backend.merge_chunks(interview_id, blob_name, total_chunks, session_id)
 
     # -------------------------------------------------------------------
     # 🧹 Cleanup helpers
     # -------------------------------------------------------------------
+    @staticmethod
+    def delete_chunks(sources: list) -> None:
+        """Remove the chunks a merge consumed."""
+        (_Cloud if _use_azure() else LocalStorageService).delete_chunks(sources)
+
+    @staticmethod
+    def reset_chunks(interview_id: str, session_id: str) -> None:
+        """Remove the unmerged chunks of one recording session."""
+        (_Cloud if _use_azure() else LocalStorageService).reset_chunks(interview_id, session_id)
+
     @staticmethod
     def delete_folder(prefix: str) -> None:
         """Delete all blobs or files under a given prefix/path."""
@@ -67,11 +78,9 @@ class StorageService:
     # 📥 Download utilities
     # -------------------------------------------------------------------
     @staticmethod
-    def download_to_temp(interview_id: str, filename: str) -> str:
-        """Download a blob/file temporarily to local disk."""
-        if _use_azure():
-            return _Cloud.download_to_temp(interview_id, filename)
-        return LocalStorageService.download_to_temp(interview_id, filename)
+    def open_file(interview_id: str, filename: str) -> Union[str, StoredBlob]:
+        """A local path, or a StoredBlob to stream from Azure. Raises if missing."""
+        return (_Cloud if _use_azure() else LocalStorageService).open_file(interview_id, filename)
 
     # -------------------------------------------------------------------
     # 📋 Listing helpers
