@@ -17,7 +17,6 @@ export default function Home() {
   const { user, isAuthenticated, isLoading } = useAuth();
   
   useEffect(() => {
-    // Original redirect logic
     if (isAuthenticated && user && !isLoading) {
       const dashboardPath = user.userType === 'recruiter' ? '/recruiter' : '/candidate';
       router.push(dashboardPath);
