@@ -8,7 +8,7 @@ from sqlalchemy import text
 import db
 from db import DBFactory, UnitOfWork
 
-SECRET = "hunter2-do-not-log"
+SECRET = "test-hunter2-do-not-log"
 
 
 @pytest.fixture

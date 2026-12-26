@@ -1,0 +1,14 @@
+# Never bake settings or secrets into an image
+.env
+.env.*
+!.env.example
+.git
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+logs/
+uploads/
+processed/
+tests/

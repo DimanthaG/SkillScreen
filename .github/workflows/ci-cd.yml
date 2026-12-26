@@ -1,121 +1,115 @@
-# ⚠️ SAMPLE GITHUB WORKFLOW - CUSTOMIZE FOR YOUR CI/CD REQUIREMENTS
-name: CI/CD Pipeline
+name: CI
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [main, dev, stable-frontend]
   pull_request:
-    branches: [ main, develop ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  secrets:
+    name: No committed secrets
     runs-on: ubuntu-latest
-    
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_PASSWORD: password
-          POSTGRES_DB: test_db
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 5432:5432
-
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Set up Python
-      uses: actions/setup-python@v4
-      with:
-        python-version: '3.11'
-    
-    - name: Set up Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: '18'
-    
-    - name: Install Python dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install pytest pytest-cov flake8
-    
-    - name: Install Node.js dependencies
-      run: |
-        cd frontend
-        npm ci
-    
-    - name: Lint Python code
-      run: |
-        flake8 backend/ services/ --count --select=E9,F63,F7,F82 --show-source --statistics
-        flake8 backend/ services/ --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
-    
-    - name: Lint TypeScript/JavaScript code
-      run: |
-        cd frontend
-        npm run lint
-    
-    - name: Test Python services
-      run: |
-        for service in backend/* services/*; do
-          if [ -f "$service/requirements.txt" ]; then
-            echo "Testing $service..."
-            cd "$service"
-            pip install -r requirements.txt
-            python -m pytest tests/ -v --cov=src --cov-report=xml || true
-            cd - > /dev/null
-          fi
-        done
-    
-    - name: Test Frontend
-      run: |
-        cd frontend
-        npm test -- --coverage --watchAll=false
-    
-    - name: Upload coverage reports
-      uses: codecov/codecov-action@v3
-      with:
-        files: ./backend/*/coverage.xml,./services/*/coverage.xml,./frontend/coverage/lcov.info
+      - uses: actions/checkout@v4
+      - run: python3 scripts/check_secrets.py
+      - run: python3 -m unittest scripts/test_check_secrets.py
 
-  build:
+  backend:
+    name: Test ${{ matrix.service }}
     runs-on: ubuntu-latest
-    needs: test
-    
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: api-gateway
+          - service: assessment-service
+          - service: coding-service
+          - service: common-service
+          - service: media-service
+          - service: orchestration-service
+          # Starlette 0.27's TestClient needs httpx below 0.28
+          - service: interview-service
+            extra: httpx<0.28
+          # test_api.py imports a class that no longer exists
+          - service: text-service
+            requirements: requirements_simple.txt
+            extra: httpx<0.28
+            args: --ignore=tests/test_api.py
+          # librosa 0.10.1 still imports pkg_resources
+          - service: audio-ai-service
+            apt: ffmpeg libsndfile1
+            extra: setuptools<80
+          - service: video-ai-service
+            extra: httpx
+    defaults:
+      run:
+        working-directory: backend/${{ matrix.service }}
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
-    
-    - name: Build Docker images
-      run: |
-        docker-compose build
-    
-    - name: Test Docker images
-      run: |
-        docker-compose up -d
-        sleep 30
-        docker-compose ps
-        docker-compose down
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/${{ matrix.service }}/requirements*.txt
+      - if: matrix.apt
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ${{ matrix.apt }}
+      - run: pip install -r ${{ matrix.requirements || 'requirements.txt' }} pytest pytest-asyncio ${{ matrix.extra && format('"{0}"', matrix.extra) || '' }}
+      - run: python -m pytest tests ${{ matrix.args }}
 
-  security-scan:
+  frontend:
+    name: Frontend
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Run Trivy vulnerability scanner
-      uses: aquasecurity/trivy-action@master
-      with:
-        scan-type: 'fs'
-        scan-ref: '.'
-        format: 'sarif'
-        output: 'trivy-results.sarif'
-    
-    - name: Upload Trivy scan results
-      uses: github/codeql-action/upload-sarif@v2
-      with:
-        sarif_file: 'trivy-results.sarif'
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: node --test tests/*.mjs
+      - run: node --experimental-strip-types --test src/lib/chunkUploader.test.mjs
+      - run: npm run build
+      # The code had 145 lint errors when lint first ran. Remove continue-on-error once they are fixed.
+      - name: Lint (report only)
+        run: npm run lint
+        continue-on-error: true
+
+  images:
+    name: Build ${{ matrix.service }} image
+    needs: backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # audio-ai-service and video-ai-service are left out: PyTorch makes them many GB.
+        service:
+          - api-gateway
+          - assessment-service
+          - coding-service
+          - common-service
+          - interview-service
+          - media-service
+          - notification-service
+          - orchestration-service
+          - sso-service
+          - text-ai-service
+          - text-service
+          - user-service
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build backend/${{ matrix.service }}

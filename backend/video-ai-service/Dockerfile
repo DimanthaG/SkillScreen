@@ -5,14 +5,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 # --- System Dependencies ---
-# Includes: cmake, OpenCV runtime libs, git (for model weights), and build essentials for compiling dependencies
+# Includes: OpenCV runtime libs, and git (for model weights)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
-    cmake \
     libgl1 \
     libglib2.0-0 \
     git \
-    build-essential \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -34,4 +32,4 @@ ENV YOLO_CONFIG_DIR=/app/.ultra_cfg \
 
 # --- Default Command ---
 # If you’re using FastAPI (as most of your files suggest)
-CMD ["/bin/sh", "-lc", "uvicorn app.video-service:app --host 0.0.0.0 --port ${SERVER_PORT:-5010}"]
+CMD ["/bin/sh", "-lc", "exec uvicorn app.video-service:app --host 0.0.0.0 --port ${PORT:-${SERVER_PORT:-5010}}"]

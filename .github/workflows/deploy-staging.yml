@@ -1,8 +1,7 @@
 name: Deploy to Staging
 
+# Template: it builds the images but has no deploy commands yet, so it runs only by hand.
 on:
-  push:
-    branches: [ develop ]
   workflow_dispatch:
 
 jobs:
@@ -25,7 +24,8 @@ jobs:
     
     - name: Build and push Docker images
       run: |
-        docker-compose build
+        # Compose needs these set to read the file; the images do not contain them
+        DATABASE_URL=dummy SECRET_KEY=dummy-key docker compose -f docker-compose.dev.yml build
         # Add your Docker registry push commands here
     
     - name: Deploy to staging environment

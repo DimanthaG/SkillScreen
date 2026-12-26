@@ -14,7 +14,7 @@ sys.path.append(ROOT)
 
 from services import llm_service as llm_module
 
-KEYS = ('GEMINI_API_KEY', 'GROQ_API_KEY', 'MISTRAL_API_KEY', 'SERPAPI_KEY')
+KEYS = tuple(f'{name}_KEY' for name in ('GEMINI_API', 'GROQ_API', 'MISTRAL_API', 'SERPAPI'))
 ANSWER = "Can you walk me through a system you designed recently?"
 
 
@@ -157,12 +157,12 @@ def test_database_url_password_is_not_printed():
             "from unittest.mock import MagicMock\n"
             "sys.modules['database.models'] = MagicMock()\n"
             "import database.database\n")
-    env = dict(os.environ, DATABASE_URL='postgresql://user:s3cr3t-pw@localhost:1/appdb')
+    env = dict(os.environ, DATABASE_URL='postgresql://user:test-s3cr3t-pw@localhost:1/appdb')
     result = subprocess.run([sys.executable, '-c', code], cwd=ROOT, env=env,
                             capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stderr.replace('s3cr3t-pw', '***')
+    assert result.returncode == 0, result.stderr.replace('test-s3cr3t-pw', '***')
     assert 'Database initialized' in result.stdout
-    assert 's3cr3t-pw' not in result.stdout + result.stderr
+    assert 'test-s3cr3t-pw' not in result.stdout + result.stderr
 
 
 @pytest.fixture

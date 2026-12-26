@@ -77,7 +77,6 @@ anthropic==0.7.8
 
 # Optional: Video processing (for future video analysis)
 opencv-python==4.8.1.78
-mediapipe==0.10.7
 
 # Optional: Audio processing (for future audio analysis)
 librosa==0.10.1
