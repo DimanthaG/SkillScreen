@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     WHISPER_MODEL_SIZE: str = "base"  # tiny, base, small, medium, large
     WHISPER_DEVICE: str = "cpu"  # cpu or cuda
     MODEL_CACHE_DIR: str = "./models"
+    WHISPER_CPU_THREADS: int = 0  # 0 = CTranslate2 default (OMP_NUM_THREADS, else 4)
+    WHISPER_NUM_WORKERS: int = 1  # transcriptions one model runs in parallel
+    AUDIO_MAX_CONCURRENT_JOBS: int = 2  # request-handled jobs running at once
     
     # Processing Settings
     MAX_VIDEO_DURATION_MINUTES: int = 30

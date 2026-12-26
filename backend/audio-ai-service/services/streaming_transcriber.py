@@ -1,7 +1,8 @@
 import numpy as np
 from typing import Dict
 from faster_whisper import WhisperModel
-from config import logger
+from config import logger, settings
+from services.model_registry import get_model
 import time
 import asyncio
 from functools import partial
@@ -14,10 +15,19 @@ class StreamingTranscriber:
         """Initialize streaming transcriber"""
         logger.info(f"Initializing streaming transcriber with model: {model_size}")
         
-        self.model = WhisperModel(
-            model_size,
-            device="cpu",
-            compute_type="int8"
+        # Shared between sessions, kept apart from the batch model so a long batch
+        # job does not queue ahead of live audio. Sizes other than the defaults are
+        # client-chosen, so they are freed once no session uses them.
+        self.model = get_model(
+            ("whisper", "streaming", model_size, "cpu", "int8"),
+            lambda: WhisperModel(
+                model_size,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=settings.WHISPER_CPU_THREADS,
+                num_workers=settings.WHISPER_NUM_WORKERS
+            ),
+            keep=model_size in ("base", settings.WHISPER_MODEL_SIZE)
         )
         
         self.sample_rate = 16000

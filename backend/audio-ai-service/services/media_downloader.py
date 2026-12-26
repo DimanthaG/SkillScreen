@@ -62,7 +62,7 @@ class MediaDownloader:
             
             with open(destination_path, "wb") as download_file:
                 download_stream = blob_client.download_blob()
-                download_file.write(download_stream.readall())
+                download_stream.readinto(download_file)  # chunked, not all in memory
             
             logger.info(f"{log_prefix} Successfully downloaded from Azure Blob")
             return True
@@ -250,6 +250,15 @@ class MediaDownloader:
         url_lower = url.lower()
         return self._get_extension_for_media_type(url_lower, media_type)
     
+    def _media_type_for_suffix(self, suffix: str) -> str:
+        return 'audio' if suffix in ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'] else 'video'
+    
+    def local_media_type(self, path: str) -> str:
+        """Media type download() would report for a local file"""
+        return self._media_type_for_suffix(
+            self._determine_file_extension(path, detect_media_type(path))
+        )
+    
     def _copy_local_file(
         self, 
         local_path: str, 
@@ -269,11 +278,11 @@ class MediaDownloader:
         """
         try:
             media_path = create_temp_file(suffix=suffix)
+            self.downloaded_files.append(media_path)  # before copying: a partial copy is removed too
             shutil.copyfile(local_path, media_path)
             logger.info(f"{log_prefix} Copied local media to: {media_path}")
             
-            self.downloaded_files.append(media_path)
-            media_type = 'audio' if suffix in ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'] else 'video'
+            media_type = self._media_type_for_suffix(suffix)
             
             return media_path, media_type, None
             

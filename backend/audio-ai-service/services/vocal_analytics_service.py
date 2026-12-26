@@ -11,7 +11,8 @@ class VocalAnalyticsService:
         self.sample_rate = 16000  # 16kHz (same as audio extraction)
     
     def analyze(self, audio_path: str, transcript: str, 
-                word_timestamps: List[Dict], duration: float) -> Dict:
+                word_timestamps: List[Dict], duration: float,
+                audio: Optional[np.ndarray] = None) -> Dict:
         """
         Complete vocal analysis
         
@@ -20,6 +21,7 @@ class VocalAnalyticsService:
             transcript: Transcribed text
             word_timestamps: List of words with timestamps
             duration: Audio duration in seconds
+            audio: audio_path already decoded at 16 kHz, if the caller has it
         
         Returns:
             Dictionary with all analytics
@@ -28,7 +30,9 @@ class VocalAnalyticsService:
             logger.info("Starting vocal analytics...")
             
             # Load audio
-            audio, sr = librosa.load(audio_path, sr=self.sample_rate)
+            sr = self.sample_rate
+            if audio is None:
+                audio, sr = librosa.load(audio_path, sr=sr)
             
             # Calculate metrics
             speaking_rate = self._calculate_speaking_rate(transcript, word_timestamps, duration)
@@ -95,18 +99,13 @@ class VocalAnalyticsService:
             # Extract pitch using librosa
             pitches, magnitudes = librosa.piptrack(y=audio, sr=sr)
             
-            # Get pitch values where magnitude is highest
-            # Get pitch values where magnitude is highest
-            pitch_values = []
-            for t in range(pitches.shape[1]):
-                index = magnitudes[:, t].argmax()
-                pitch = pitches[index, t]
-    
-                # Filter valid pitch range (human voice: 80-400 Hz)
-                # This excludes harmonics and noise
-                if 80 <= pitch <= 400:
-                    pitch_values.append(pitch)
-           
+            # In each frame, take the pitch of the strongest bin
+            strongest = magnitudes.argmax(axis=0)
+            pitch_values = pitches[strongest, np.arange(pitches.shape[1])]
+            
+            # Filter valid pitch range (human voice: 80-400 Hz)
+            # This excludes harmonics and noise
+            pitch_values = pitch_values[(pitch_values >= 80) & (pitch_values <= 400)]
             
             if len(pitch_values) == 0:
                 return {
@@ -116,8 +115,6 @@ class VocalAnalyticsService:
                     "max_hz": 0,
                     "range_hz": 0
                 }
-            
-            pitch_values = np.array(pitch_values)
             
             mean_pitch = float(np.mean(pitch_values))
             std_pitch = float(np.std(pitch_values))

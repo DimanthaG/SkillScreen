@@ -21,7 +21,6 @@ librosa==0.10.1
 soundfile==0.12.1
 
 # ASR
-openai-whisper==20231117
 faster-whisper==1.0.3
 
 # Text-to-Speech

@@ -1,7 +1,9 @@
 import time
 import signal
 import threading
+from functools import partial
 from typing import Dict, Optional
+import librosa
 from config import logger, settings
 from services.media_downloader import MediaDownloader
 from services.audio_extractor import AudioExtractor
@@ -12,6 +14,7 @@ from services.vocal_analytics_service import VocalAnalyticsService
 from services.confidence_analyzer import ConfidenceAnalyzer
 from services.communication_scorer import CommunicationScorer
 from services.reading_detector import ReadingDetector
+from utils.concurrency import run_blocking
 
 
 class TimeoutError(Exception):
@@ -37,9 +40,20 @@ class AudioProcessingService:
         self.communication_scorer = CommunicationScorer()
         self.reading_detector = ReadingDetector()
     
+    async def process_in_threadpool(self, media_url: str, **kwargs) -> Dict:
+        """process() for async callers, keeping the processing timeout"""
+        # SIGALRM only works on the main thread, so the pool needs its own timeout
+        start_time = time.time()
+        return await run_blocking(
+            partial(self.process, media_url, **kwargs),
+            timeout=settings.PROCESSING_TIMEOUT_SECONDS,
+            on_timeout=partial(self._timeout_response, media_url, start_time)
+        )
+    
     def process(self, media_url: str, session_id: Optional[str] = None, 
                 candidate_id: Optional[str] = None, 
-                include_analytics: bool = False) -> Dict:
+                include_analytics: bool = False,
+                is_local_file: bool = False) -> Dict:
         """
         Process media (audio or video) through complete pipeline
         
@@ -48,6 +62,7 @@ class AudioProcessingService:
             session_id: Optional session identifier
             candidate_id: Optional candidate identifier
             include_analytics: If True, run vocal analytics (only if no cheating)
+            is_local_file: media_url is a file the caller downloaded and will delete
         
         Returns:
             Dictionary with processing results
@@ -74,7 +89,11 @@ class AudioProcessingService:
             
             # Step 1: Download media (auto-detect type)
             logger.info("Step 1/6: Downloading media...")
-            media_path, media_type, error = self.downloader.download(media_url)
+            if is_local_file:
+                media_path, error = media_url, None
+                media_type = self.downloader.local_media_type(media_url)
+            else:
+                media_path, media_type, error = self.downloader.download(media_url)
             if error:
                 return self._error_response(media_url, "download", error, start_time)
             
@@ -107,6 +126,15 @@ class AudioProcessingService:
             word_count = self.transcriber.get_word_count(transcription_result["text"])
             logger.info(f"Transcription complete: {word_count} words")
             
+            # Decode once for filler detection and vocal analytics
+            audio = None
+            if settings.ENABLE_FILLER_DETECTION or include_analytics:
+                try:
+                    audio, _ = librosa.load(audio_path, sr=16000)
+                except Exception as e:
+                    # Each consumer retries and handles the failure itself
+                    logger.warning(f"Could not preload audio: {str(e)}")
+            
             # Step 4: Detect fillers (linguistic + acoustic)
             logger.info("Step 4/6: Detecting filler words (linguistic + acoustic)...")
             filler_results = {}
@@ -114,7 +142,8 @@ class AudioProcessingService:
                 filler_results = self.filler_detector.detect_combined(
                     audio_path=audio_path,
                     word_timestamps=transcription_result["words"],
-                    duration=duration
+                    duration=duration,
+                    audio=audio
                 )
                 logger.info(f"Fillers detected: {filler_results['total_fillers']} total")
                 logger.info(f"  - Linguistic: {filler_results['linguistic_count']}")
@@ -157,7 +186,8 @@ class AudioProcessingService:
                             audio_path=audio_path,
                             transcript=transcription_result["text"],
                             word_timestamps=transcription_result["words"],
-                            duration=duration
+                            duration=duration,
+                            audio=audio
                         )
                         
                         # Run confidence analysis
@@ -249,12 +279,7 @@ class AudioProcessingService:
             return response
             
         except TimeoutError:
-            logger.error(f"Processing timeout after {settings.PROCESSING_TIMEOUT_SECONDS}s")
-            return self._error_response(
-                media_url, "timeout",
-                f"Processing exceeded {settings.PROCESSING_TIMEOUT_SECONDS}s timeout",
-                start_time
-            )
+            return self._timeout_response(media_url, start_time)
         
         except Exception as e:
             logger.error(f"Unexpected error during processing: {str(e)}", exc_info=True)
@@ -270,6 +295,14 @@ class AudioProcessingService:
             self.downloader.cleanup()
             if media_type and media_type != 'audio':
                 self.extractor.cleanup()
+    
+    def _timeout_response(self, media_url: str, start_time: float) -> Dict:
+        logger.error(f"Processing timeout after {settings.PROCESSING_TIMEOUT_SECONDS}s")
+        return self._error_response(
+            media_url, "timeout",
+            f"Processing exceeded {settings.PROCESSING_TIMEOUT_SECONDS}s timeout",
+            start_time
+        )
     
     def _error_response(self, media_url: str, step: str, error: str, 
                        start_time: float) -> Dict:
