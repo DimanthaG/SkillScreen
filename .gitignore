@@ -230,6 +230,7 @@ yarn-error.log*
 .next/
 out/
 .vercel
+*.tsbuildinfo
 
 # Media files
 *.mp4
