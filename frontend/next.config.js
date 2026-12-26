@@ -1,7 +1,12 @@
+// Gateway behind the /api-proxy rewrite. Read at build time.
+const API_PROXY_TARGET = process.env.API_PROXY_TARGET || 'http://4.206.209.183:80';
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
-  swcMinify: true,
+  // Stop `next dev` writing AGENTS.md into the project.
+  agentRules: false,
+  experimental: { agentUpgrade: false },
   images: {
     remotePatterns: [
       {
@@ -12,16 +17,11 @@ const nextConfig = {
       },
     ],
   },
-  webpack: (config, { isServer }) => {
-    // Disable webpack cache to avoid hanging issues
-    config.cache = false;
-    return config;
-  },
   async rewrites() {
     return [
       {
         source: '/api-proxy/:path*',
-        destination: 'http://4.206.209.183:80/:path*',
+        destination: `${API_PROXY_TARGET}/:path*`,
       },
     ]
   },

@@ -237,7 +237,7 @@ function hexToRgba(hex: string): [number, number, number, number] {
 
 export function LogoDither({ className, style, scale = 0.35 }: LogoDitherProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const animationRef = useRef<number>();
+  const animationRef = useRef<number>(undefined);
   const glRef = useRef<WebGL2RenderingContext | null>(null);
   const programRef = useRef<WebGLProgram | null>(null);
   const startTimeRef = useRef<number>(Date.now());
