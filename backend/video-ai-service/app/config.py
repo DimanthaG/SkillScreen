@@ -85,6 +85,8 @@ class Settings:
     TARGET_FPS: float = float(os.getenv("TARGET_FPS", "5"))
     MIN_SEGMENT_SEC: float = float(os.getenv("MIN_SEGMENT_SEC", "1.0"))
     JOIN_GAP_SEC: float = float(os.getenv("JOIN_GAP_SEC", "0.5"))
+    # Sampled frames sent to each model at once
+    INFERENCE_BATCH: int = int(os.getenv("INFERENCE_BATCH", "8"))
     DRAW_ANNOTATIONS: bool = _get_bool("DRAW_ANNOTATIONS", "1")
 
     # app/config.py (add/adjust these defaults)

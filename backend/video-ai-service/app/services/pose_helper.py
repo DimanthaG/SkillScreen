@@ -19,20 +19,24 @@ def _angle_deg(v1: np.ndarray, v2: np.ndarray) -> float:
     c = float(np.clip(np.dot(v1, v2) / (n1 * n2), -1.0, 1.0))
     return float(math.degrees(math.acos(c)))
 
-def extract_keypoints(pose_model, frame_bgr) -> Optional[Dict[str, Any]]:
+def keypoints_from_result(res) -> Optional[Dict[str, Any]]:
     """
     Returns {'kps': np.ndarray (17,3)} or None. (x,y,conf) per kp.
     """
     try:
-        res = pose_model.predict(frame_bgr, verbose=False)[0]
-        if not hasattr(res, "keypoints") or res.keypoints is None or len(res.keypoints) == 0:
+        if res is None or getattr(res, "keypoints", None) is None or len(res.keypoints) == 0:
             return None
-        # take the person with highest confidence
         kps = res.keypoints.data.cpu().numpy()  # (n,17,3)
         if kps.ndim != 3 or kps.shape[1] < 17:
             return None
         # choose the first (best) track
         return {"kps": kps[0]}
+    except Exception:
+        return None
+
+def extract_keypoints(pose_model, frame_bgr) -> Optional[Dict[str, Any]]:
+    try:
+        return keypoints_from_result(pose_model.predict(frame_bgr, verbose=False)[0])
     except Exception:
         return None
 

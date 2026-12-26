@@ -9,9 +9,7 @@ from fastapi import HTTPException
 
 from app.core.logging import get_logger
 from app.config import settings
-from app.services.video_analyzer import VideoAnalyzer
-from app.helpers.state_metrics import TrackingState
-from app.services.models_loader import load_yolo, warmup, pick_first_existing
+from app.services.analysis_service import ensure_models, make_analyzer
 import re
 _LOG = get_logger("processed_service")
 
@@ -103,38 +101,6 @@ def _list_sessions(user_id: str) -> List[Dict[str, Any]]:
         items.append({"timestamp": None, "video_path": None, "report_path": legacy})
     return sorted(items, key=lambda x: (x["timestamp"] or ""))
 
-# ---------- Model cache & init ----------
-
-_face_model = None
-_person_model = None
-_object_model = None
-_pose_model = None
-_state = TrackingState(ema_alpha=0.25)
-
-def ensure_models():
-    """Lazy model init: usable from controllers & tests."""
-    global _face_model, _person_model, _object_model, _pose_model
-    if _face_model and _person_model:
-        return
-
-    face_w = pick_first_existing(settings.FACE_MODEL_CANDIDATES)
-    if not face_w:
-        raise HTTPException(500, "Face model not found.")
-    _face_model = load_yolo(face_w, use_gpu=settings.USE_GPU, use_half=getattr(settings, "USE_HALF", False)); warmup(_face_model)
-
-    person_w = pick_first_existing(settings.PERSON_MODEL_CANDIDATES)
-    if not person_w:
-        raise HTTPException(500, "Person model not found.")
-    _person_model = load_yolo(person_w, use_gpu=settings.USE_GPU, use_half=getattr(settings, "USE_HALF", False)); warmup(_person_model)
-
-    obj_w = pick_first_existing(getattr(settings, "OBJECT_MODEL_CANDIDATES", []))
-    if obj_w:
-        _object_model = load_yolo(obj_w, use_gpu=settings.USE_GPU, use_half=getattr(settings, "USE_HALF", False)); warmup(_object_model)
-
-    pose_w = pick_first_existing(getattr(settings, "POSE_MODEL_CANDIDATES", []))
-    if pose_w:
-        _pose_model = load_yolo(pose_w, use_gpu=settings.USE_GPU, use_half=getattr(settings, "USE_HALF", False)); warmup(_pose_model)
-
 # ---------- Service API (used by controller) ----------
 
 def svc_list_sessions(user_id: str) -> Dict[str, Any]:
@@ -202,13 +168,7 @@ def svc_create_process(user_id: str, video_url: str) -> Dict[str, Any]:
     if not os.path.isfile(src):
         raise HTTPException(404, f"Source video not found: {src}")
 
-    analyzer = VideoAnalyzer(
-        face_model=_face_model,
-        person_model=_person_model,
-        object_model=_object_model,
-        pose_model=_pose_model,
-        state=_state,
-    )
+    analyzer = make_analyzer()
     try:
         result = analyzer.analyze(src_video_path=src, user_id=user_id, source_url=video_url)
     except Exception as e:
@@ -284,13 +244,7 @@ def svc_reprocess_session(user_id: str, timestamp: str) -> Dict[str, Any]:
     if not os.path.isfile(src):
         raise HTTPException(404, f"Original source video not found: {src}")
 
-    analyzer = VideoAnalyzer(
-        face_model=_face_model,
-        person_model=_person_model,
-        object_model=_object_model,
-        pose_model=_pose_model,
-        state=_state,
-    )
+    analyzer = make_analyzer()
     try:
         result = analyzer.analyze(src_video_path=src, user_id=user_id, source_url=report.get("source_url"))
     except Exception as e:

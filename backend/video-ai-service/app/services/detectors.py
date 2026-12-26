@@ -1,5 +1,6 @@
 # app/services/detectors.py
 from __future__ import annotations
+import threading
 from typing import List, Dict, Any, Optional, Iterable
 import numpy as np
 from app.core.logging import get_logger
@@ -18,70 +19,81 @@ def _extract(result):
     except Exception:
         return np.empty((0, 4)), np.empty((0,)), None
 
+# Ultralytics models keep state between calls and are not thread-safe.
+INFERENCE_LOCK = threading.Lock()
+
 def _predict(model, frame):
     if model is None:
         return None
     try:
-        return model.predict(frame, stream=False, verbose=False)
+        with INFERENCE_LOCK:
+            return model.predict(frame, stream=False, verbose=False)
     except Exception:
         return None
 
-def detect_faces(model, frame, max_faces: Optional[int] = None) -> List[Dict[str, Any]]:
+def predict_batch(model, frames: List[np.ndarray]) -> List[Any]:
+    """One result per frame, None where inference failed. Frames share one size."""
+    if model is None or not frames:
+        return [None] * len(frames)
+    if len(frames) > 1:
+        res = _predict(model, frames)
+        if res is not None and len(res) == len(frames):
+            return list(res)
+        _LOG.warning("Batch of %d frames failed; retrying one at a time", len(frames))
+    out = []
+    for frame in frames:
+        res = _predict(model, frame)
+        out.append(res[0] if res else None)
+    return out
+
+def _single(model, frame):
     res = _predict(model, frame)
-    r = res[0] if isinstance(res, (list, tuple)) and res else res
+    return res[0] if isinstance(res, (list, tuple)) and res else res
+
+def parse_faces(r, max_faces: Optional[int] = None) -> List[Dict[str, Any]]:
     if r is None:
-        _LOG.exception("face inference failed")
+        _LOG.error("face inference failed")
         return []
     xyxy, conf, _ = _extract(r)
     if xyxy.size == 0:
         return []
     k = max_faces or settings.MAX_FACES
     order = np.argsort(-conf)[:k]
-    out = []
-    for i in order:
-        b = xyxy[i]
-        out.append({"bbox": [int(b[0]), int(b[1]), int(b[2]), int(b[3])], "conf": float(conf[i])})
-    return out
+    return [{"bbox": [int(v) for v in xyxy[i][:4]], "conf": float(conf[i])} for i in order]
 
-def detect_persons(model, frame, max_people: int = 10) -> List[Dict[str, Any]]:
-    res = _predict(model, frame)
-    r = res[0] if isinstance(res, (list, tuple)) and res else res
+def parse_persons(r, max_people: int = 10) -> List[Dict[str, Any]]:
     if r is None:
-        _LOG.exception("person inference failed")
+        _LOG.error("person inference failed")
         return []
     xyxy, conf, classes = _extract(r)
     if xyxy.size == 0 or classes is None:
         return []
     # COCO "person" id is 0 on common YOLO weights
     mask = (classes == 0)
-    if not mask.any():
-        return []
     xyxy, conf = xyxy[mask], conf[mask]
     order = np.argsort(-conf)[:max_people]
-    return [
-        {"bbox": [int(xyxy[i][0]), int(xyxy[i][1]), int(xyxy[i][2]), int(xyxy[i][3])], "conf": float(conf[i])}
-        for i in order
-    ]
+    return [{"bbox": [int(v) for v in xyxy[i][:4]], "conf": float(conf[i])} for i in order]
 
-def detect_objects(model, frame, class_ids: Iterable[int], topk: int = 20) -> List[Dict[str, Any]]:
-    res = _predict(model, frame)
-    r = res[0] if isinstance(res, (list, tuple)) and res else res
+def parse_objects(r, class_ids: Iterable[int], topk: int = 20) -> List[Dict[str, Any]]:
     if r is None:
-        _LOG.exception("object inference failed")
+        _LOG.error("object inference failed")
         return []
     xyxy, conf, classes = _extract(r)
     if xyxy.size == 0 or classes is None:
         return []
     mask = np.isin(classes, list(class_ids))
-    if not mask.any():
-        return []
     xyxy, conf, classes = xyxy[mask], conf[mask], classes[mask]
     order = np.argsort(-conf)[:topk]
     return [
-        {
-            "bbox": [int(xyxy[i][0]), int(xyxy[i][1]), int(xyxy[i][2]), int(xyxy[i][3])],
-            "conf": float(conf[i]),
-            "class_id": int(classes[i]),
-        }
+        {"bbox": [int(v) for v in xyxy[i][:4]], "conf": float(conf[i]), "class_id": int(classes[i])}
         for i in order
     ]
+
+def detect_faces(model, frame, max_faces: Optional[int] = None) -> List[Dict[str, Any]]:
+    return parse_faces(_single(model, frame), max_faces)
+
+def detect_persons(model, frame, max_people: int = 10) -> List[Dict[str, Any]]:
+    return parse_persons(_single(model, frame), max_people)
+
+def detect_objects(model, frame, class_ids: Iterable[int], topk: int = 20) -> List[Dict[str, Any]]:
+    return parse_objects(_single(model, frame), class_ids, topk)

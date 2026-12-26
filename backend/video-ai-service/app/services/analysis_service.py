@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import os
+import shutil
+import threading
 from datetime import datetime
 from typing import Dict, Any, Tuple, Optional, List
 from urllib.parse import urlparse
 
 from fastapi import HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from app.core.logging import get_logger
 from app.config import settings
 from app.services.video_analyzer import VideoAnalyzer
@@ -26,7 +29,6 @@ _face_model = None
 _person_model = None
 _object_model = None
 _pose_model = None
-_state = TrackingState(ema_alpha=0.25)
 
 _VALID_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".webm")
 
@@ -34,8 +36,16 @@ _VALID_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".webm")
 # ---------------------------
 # Internal helpers
 # ---------------------------
-def _ensure_models() -> None:
-    """Lazy, idempotent model init (mirrors your previous logic)."""
+_models_lock = threading.Lock()
+
+
+def ensure_models() -> None:
+    """Load the models once, however many requests arrive while they load."""
+    with _models_lock:
+        _load_models()
+
+
+def _load_models() -> None:
     global _face_model, _person_model, _object_model, _pose_model
     if _face_model is not None and _person_model is not None:
         return
@@ -106,13 +116,14 @@ def _build_upload_target(user_id: str, filename: str) -> str:
     return os.path.join(user_dir, f"{user_id}_{ts}{ext}")
 
 
-def _make_analyzer() -> VideoAnalyzer:
+def make_analyzer() -> VideoAnalyzer:
     return VideoAnalyzer(
         face_model=_face_model,
         person_model=_person_model,
         object_model=_object_model,
         pose_model=_pose_model if getattr(settings, "POSE_ENABLED", True) else None,
-        state=_state,
+        # Fresh per video: two analyses at once must not mix their running averages.
+        state=TrackingState(ema_alpha=0.25),
     )
 
 
@@ -136,37 +147,39 @@ def svc_status() -> Dict[str, Any]:
 
 
 def svc_reset() -> Dict[str, Any]:
-    _state.reset()
+    """Kept for existing callers: every analysis now starts from a clean state."""
     return {"ok": True, "msg": "State reset"}
+
+
+def _store_and_analyze(user_id: str, filename: str, source) -> Dict[str, Any]:
+    ensure_models()
+
+    target_path = _build_upload_target(user_id, filename.lower())
+    with open(target_path, "wb") as f:
+        shutil.copyfileobj(source, f, 1024 * 1024)
+
+    try:
+        return make_analyzer().analyze(target_path, user_id=user_id, source_url=None)
+    except Exception as e:
+        _LOG.exception("Video analysis failed")
+        raise HTTPException(400, f"Video processing error: {e}")
 
 
 async def svc_analyze_upload(user_id: str, file: UploadFile) -> Dict[str, Any]:
     if cv2 is None:
         raise HTTPException(500, "OpenCV not available; install opencv-python-headless")
-
-    _ensure_models()
-
-    target_path = _build_upload_target(user_id, (file.filename or "").lower())
-    data = await file.read()
-    with open(target_path, "wb") as f:
-        f.write(data)
-
-    analyzer = _make_analyzer()
-    try:
-        return analyzer.analyze(target_path, user_id=user_id, source_url=None)
-    except Exception as e:
-        _LOG.exception("Video analysis failed")
-        raise HTTPException(400, f"Video processing error: {e}")
+    # Minutes of work: off the event loop, so /health and other requests still answer.
+    return await run_in_threadpool(_store_and_analyze, user_id, file.filename or "", file.file)
 
 
 def svc_analyze_url(user_id: str, video_url: str) -> Dict[str, Any]:
     if cv2 is None:
         raise HTTPException(500, "OpenCV not available; install opencv-python-headless")
 
-    _ensure_models()
+    ensure_models()
 
     local_path = _resolve_local_video_path(user_id, video_url)
-    analyzer = _make_analyzer()
+    analyzer = make_analyzer()
     try:
         return analyzer.analyze(local_path, user_id=user_id, source_url=str(video_url))
     except Exception as e:
@@ -199,7 +212,7 @@ def svc_list_reports(user_id: str) -> Dict[str, Any]:
 
 def svc_startup_warm() -> Dict[str, Any]:
     """For FastAPI startup hook — optional, same as ensure_models but logs model names."""
-    _ensure_models()
+    ensure_models()
     return {
         "face_model": True,
         "person_model": True,

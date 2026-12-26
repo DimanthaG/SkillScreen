@@ -8,24 +8,21 @@ from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
 
 from app.core.logging import get_logger
-from app.services.detectors import detect_faces, detect_persons
-try:
-    from app.services.detectors import detect_objects
-    _HAS_OBJECTS = True
-except Exception:
-    _HAS_OBJECTS = False
+from app.services.detectors import (
+    INFERENCE_LOCK, parse_faces, parse_objects, parse_persons, predict_batch,
+)
 
 # Pose helpers (optional)
 try:
     from app.services.pose_helper import (
-        extract_keypoints,
+        keypoints_from_result,
         head_pose_proxy,
         torso_tilt_deg,
         hand_near_face,
         eye_closure_proxy,   # NEW: blink proxy
     )
 except Exception:
-    extract_keypoints = head_pose_proxy = torso_tilt_deg = hand_near_face = eye_closure_proxy = None  # type: ignore
+    keypoints_from_result = head_pose_proxy = torso_tilt_deg = hand_near_face = eye_closure_proxy = None  # type: ignore
 
 from app.helpers.state_metrics import TrackingState
 from app.helpers.segment_rules import build_segments, rollup
@@ -72,7 +69,7 @@ def _compute_performance(summary: dict) -> dict:
     slouch     = float(summary.get("slouch_ratio",      0.0))
     handface   = float(summary.get("hand_near_face_ratio", 0.0))
     presence   = float(summary.get("face_presence",     0.0))
-    ttff       = float(summary.get("time_to_first_face_sec", 0.0))
+    ttff       = summary.get("time_to_first_face_sec", 0.0)
     integrity_p= float(summary.get("cheating_probability",  0.0))  # 0=safe .. 1=cheating
     multi_pers = float(summary.get("multi_person_ratio",    0.0))
     prohibited = float(summary.get("prohibited_ratio",      0.0))
@@ -95,7 +92,8 @@ def _compute_performance(summary: dict) -> dict:
 
     # Presence: consistent visibility + prompt start
     import numpy as np
-    ttff_pen = _clamp01(np.exp(-ttff / max(1e-6, T["ttff_penalty_s"])))  # 1.0 when ttff ~ 0s
+    # 1.0 when ttff ~ 0s; None means no face was ever seen
+    ttff_pen = 0.0 if ttff is None else _clamp01(np.exp(-float(ttff) / max(1e-6, T["ttff_penalty_s"])))
     presence_sub = _clamp01(0.7 * presence + 0.3 * ttff_pen)
 
     # Integrity: few cheating indicators, single-person presence
@@ -187,9 +185,63 @@ class VideoAnalyzer:
         self.object_model = object_model
         self.pose_model = pose_model   # optional
         self.state = state
+        self._objects_usable = True
+        self._frames_read = 0
 
         os.makedirs(settings.UPLOAD_FOLDER, exist_ok=True)
         os.makedirs(settings.PROCESSED_FOLDER, exist_ok=True)
+
+    def _infer(self, frames: List[np.ndarray], use_pose: bool) -> List[Dict[str, Any]]:
+        faces = predict_batch(self.face_model, frames)
+        persons = predict_batch(self.person_model, frames)
+        poses = predict_batch(self.pose_model, frames) if use_pose else [None] * len(frames)
+        objects: List[Any] = [None] * len(frames)
+        if self.object_model is not None and self._objects_usable:
+            objects = predict_batch(self.object_model, frames)
+            # Rotated-box (OBB) weights fill `.obb`, never `.boxes`, so nothing downstream can read them.
+            if any(r is not None and getattr(r, "boxes", None) is None for r in objects):
+                self._objects_usable = False
+                _LOG.warning("Object model gives no plain boxes; prohibited items cannot be detected with it")
+        return [
+            {"face": f, "person": p, "pose": k, "object": o}
+            for f, p, k, o in zip(faces, persons, poses, objects)
+        ]
+
+    def _frames(self, cap, stride: int, keep_skipped: bool, use_pose: bool):
+        """
+        Yield (index, frame, found) in order. `found` holds the model results for sampled
+        frames and is None for the frames in between, which are yielded only if keep_skipped
+        (the annotated video needs them).
+        """
+        batch = max(1, int(settings.INFERENCE_BATCH))
+        # Skipped frames wait for their batch too, so cap what is held in memory.
+        max_held = max(batch, 48)
+        held: List[Tuple[int, np.ndarray, bool]] = []
+        sampled = 0
+        self._frames_read = 0
+
+        def flush():
+            found = iter(self._infer([f for _, f, is_sampled in held if is_sampled], use_pose))
+            for idx, frame, is_sampled in held:
+                yield idx, frame, next(found) if is_sampled else None
+
+        while True:
+            idx = self._frames_read
+            is_sampled = idx % stride == 0
+            if is_sampled or keep_skipped:
+                ok, frame = cap.read()
+            else:
+                ok, frame = cap.grab(), None  # advance without decoding to an image
+            if not ok:
+                break
+            self._frames_read += 1
+            if frame is not None:
+                held.append((idx, frame, is_sampled))
+                sampled += is_sampled
+            if sampled >= batch or len(held) >= max_held:
+                yield from flush()
+                held, sampled = [], 0
+        yield from flush()
 
     @staticmethod
     def _fourcc():
@@ -284,7 +336,6 @@ class VideoAnalyzer:
         self.state.reset()
 
         events: List[Dict[str, Any]] = []
-        frame_idx = 0
         analyzed_frames = 0
         prohibited_frames = 0
 
@@ -336,14 +387,16 @@ class VideoAnalyzer:
             "hand_face": {"name": "hand_near_face", "need": consec_pose_need, "arr": {"len": 0, "start": None, "last": None}, "out": seg_handface},
         }
 
-        try:
-            while True:
-                ok, frame_bgr = cap.read()
-                if not ok:
-                    break
+        use_pose = (
+            self.pose_model is not None and
+            keypoints_from_result is not None and
+            getattr(settings, "POSE_ENABLED", True)
+        )
 
+        try:
+            for frame_idx, frame_bgr, found in self._frames(cap, stride, keep_skipped=writer is not None, use_pose=use_pose):
                 t_sec = frame_idx / in_fps
-                analyze_this = (frame_idx % stride == 0)
+                analyze_this = found is not None
 
                 faces: Optional[List[Dict[str, Any]]] = None
                 persons: Optional[List[Dict[str, Any]]] = None
@@ -351,8 +404,8 @@ class VideoAnalyzer:
                 metrics: Optional[Dict[str, Any]] = None
 
                 if analyze_this:
-                    faces = detect_faces(self.face_model, frame_bgr, max_faces=None)
-                    persons = detect_persons(self.person_model, frame_bgr, max_people=10)
+                    faces = parse_faces(found["face"])
+                    persons = parse_persons(found["person"], max_people=10)
 
                     face_bbox = faces[0]["bbox"] if faces else None
 
@@ -361,7 +414,8 @@ class VideoAnalyzer:
                     if getattr(settings, "EMOTION_ENABLED", True) and face_bbox is not None:
                         try:
                             from app.services.emotion_helper import infer_emotion, top_emotion
-                            emo_dist = infer_emotion(frame_bgr, face_bbox)
+                            with INFERENCE_LOCK:
+                                emo_dist = infer_emotion(frame_bgr, face_bbox)
                             if emo_dist:
                                 emo_tmp["emotion"] = emo_dist  # full distribution
                                 te = top_emotion(emo_dist, min_conf=getattr(settings, "EMOTION_MIN_CONF", 0.35))
@@ -371,30 +425,20 @@ class VideoAnalyzer:
                             pass
 
                     # Objects (existing)
-                    if _HAS_OBJECTS and self.object_model is not None:
-                        try:
-                            class_ids = getattr(settings, "PROHIBITED_CLASS_IDS", [67, 73, 63])
-                            min_conf = float(getattr(settings, "PROHIBITED_MIN_CONF", 0.4))
-                            raw_objs = detect_objects(self.object_model, frame_bgr, class_ids=class_ids, topk=20)
-                            cand_objs = [o for o in (raw_objs or []) if (o.get("conf", 0.0) >= min_conf)]
-                            objects = cand_objs
-                        except Exception:
-                            objects = None
+                    if self.object_model is not None:
+                        class_ids = getattr(settings, "PROHIBITED_CLASS_IDS", [67, 73, 63])
+                        min_conf = float(getattr(settings, "PROHIBITED_MIN_CONF", 0.4))
+                        objects = [
+                            o for o in (parse_objects(found["object"], class_ids, topk=20) if self._objects_usable else [])
+                            if o["conf"] >= min_conf
+                        ]
 
                     # --- Pose (optional) ---
                     yaw = pitch = torso = 0.0
                     near_hand = False
                     eye_open = 1.0
-                    use_pose = (
-                        self.pose_model is not None and
-                        extract_keypoints is not None and
-                        getattr(settings, "POSE_ENABLED", True)
-                    )
                     if use_pose:
-                        try:
-                            pose = extract_keypoints(self.pose_model, frame_bgr)
-                        except Exception:
-                            pose = None
+                        pose = keypoints_from_result(found["pose"])
                         if pose and "kps" in pose:
                             kps = pose["kps"]
                             try:
@@ -508,8 +552,7 @@ class VideoAnalyzer:
                 if writer is not None:
                     writer.write(frame_bgr)
 
-                frame_idx += 1
-
+            num_frames = self._frames_read
         finally:
             cap.release()
             if writer is not None:
@@ -593,7 +636,7 @@ class VideoAnalyzer:
             "input_fps": in_fps,
             "sample_stride": stride,
             "analyzed_fps_est": in_fps / stride,
-            "num_frames": frame_idx,
+            "num_frames": num_frames,
             "num_frames_analyzed": analyzed_frames,
             "events": events,
             "segments": segments,
@@ -615,7 +658,7 @@ class VideoAnalyzer:
                 "timestamp": ts,
                 "source_url": source_url,
                 "num_segments": len(segments), **summary,
-                "frames_total": frame_idx, "frames_analyzed": analyzed_frames
+                "frames_total": num_frames, "frames_analyzed": analyzed_frames
             }
         }
 
