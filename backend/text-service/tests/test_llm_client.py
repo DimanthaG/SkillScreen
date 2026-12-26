@@ -206,7 +206,7 @@ def test_resume_parsing_runs_off_the_event_loop(app_module, monkeypatch):
 
 
 def test_response_is_not_compared_with_itself(app_module):
-    """Duplicate means similar to two or more *earlier* responses."""
+    """The first answer is never a duplicate; every repeat of it is."""
     from fastapi.testclient import TestClient
     text = "I maintained a billing system for three years"
     with TestClient(app_module.app) as client:
@@ -216,4 +216,4 @@ def test_response_is_not_compared_with_itself(app_module):
             "candidate_id": candidate["candidate_id"], "job_id": job["job_id"]}).json()["session_id"]
         counts = [client.post(f'/interviews/{session_id}/respond', json={"response_text": text})
                   .json()["duplicate_count"] for _ in range(3)]
-    assert counts == [0, 0, 1]
+    assert counts == [0, 1, 2]

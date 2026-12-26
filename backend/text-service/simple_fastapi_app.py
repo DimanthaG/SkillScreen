@@ -503,9 +503,8 @@ async def submit_response(session_id: str, response: InterviewResponse):
             if score_vs_prev > 0.8:  # 80% similarity threshold
                 similarity_count += 1
         
-        # Only flag as duplicate if similar to 2 or more previous responses
-        # This prevents false positives when responses are naturally similar
-        if similarity_count >= 2:
+        # Flag any repeat of an earlier answer, starting with the first one
+        if similarity_count >= 1:
             is_duplicate = True
     
     # Check for AI-generated content (enhanced detection)

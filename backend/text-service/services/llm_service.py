@@ -15,7 +15,7 @@ import logging
 
 from utils.logger import log_info, log_error, log_warning
 
-DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash'
+DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite'
 DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b'
 DEFAULT_MISTRAL_MODEL = 'mistral-medium-latest'
 
