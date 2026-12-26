@@ -59,6 +59,7 @@ cp .env.example .env
 # Edit .env file to customize settings
 PORT=8080
 SECRET_KEY=your-secret-key
+CORS_ORIGINS=*   # comma-separated list of allowed origins
 USER_SERVICE_URL=http://user_service:8001
 ASSESSMENT_SERVICE_URL=http://assessment_service:8002
 CODING_SERVICE_URL=http://coding_service:8003
