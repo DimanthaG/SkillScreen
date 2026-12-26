@@ -5,6 +5,7 @@ Orchestrates the interview question generation pipeline by connecting:
 - Text Service (resume parsing, question generation)
 """
 
+import asyncio
 import httpx
 import os
 from typing import Dict, List, Optional, Any
@@ -111,22 +112,23 @@ class InterviewOrchestrationService:
         Returns:
             Session data with session_id and first question
         """
+        # The coding question does not depend on text-service, so generate it alongside
+        coding_task = asyncio.create_task(self._generate_coding_question_if_needed(
+            candidate_data, resume_data, job_data, interview_id
+        ))
         try:
-            # Create candidate in text-service
-            text_service_candidate_id = await self._create_text_service_candidate(candidate_data, resume_data)
-            
-            # Create job in text-service
-            text_service_job_id = await self._create_text_service_job(job_data, resume_data)
+            # Create candidate and job in text-service
+            text_service_candidate_id, text_service_job_id = await asyncio.gather(
+                self._create_text_service_candidate(candidate_data, resume_data),
+                self._create_text_service_job(job_data, resume_data),
+            )
             
             # Start interview session in text-service
             session_info = await self._start_text_service_session(text_service_candidate_id, text_service_job_id)
             session_id = session_info.get("session_id")
             first_question = session_info.get("first_question", "Tell me about yourself and your experience with this role.")
 
-            # Optionally generate a coding question
-            coding_question = await self._generate_coding_question_if_needed(
-                candidate_data, resume_data, job_data, interview_id
-            )
+            coding_question = await coding_task
             
             candidate_name = candidate_data.get("candidate_name") or resume_data.get("name", "Candidate")
             logger.info(f"Created interview session {session_id} for candidate {candidate_name}")
@@ -149,6 +151,9 @@ class InterviewOrchestrationService:
         except Exception as e:
             logger.error(f"Session creation error: {str(e)}")
             return self._get_fallback_session_result(resume_data)
+        finally:
+            # No-op once finished; the fallback result carries no coding question
+            coding_task.cancel()
 
     async def _create_text_service_candidate(self, candidate_data: Dict[str, Any], resume_data: Dict[str, Any]) -> str:
         candidate_name = candidate_data.get("candidate_name") or resume_data.get("name", "Candidate")
