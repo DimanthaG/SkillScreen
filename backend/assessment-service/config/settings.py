@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     
     # LLM Configuration (Groq API)
     groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
-    groq_model: str = Field(default="llama-3.1-70b-versatile", alias="GROQ_MODEL")
+    groq_model: str = Field(default="openai/gpt-oss-120b", alias="GROQ_MODEL")
     llm_max_tokens: int = Field(default=4096, alias="LLM_MAX_TOKENS")
     llm_temperature: float = Field(default=0.3, alias="LLM_TEMPERATURE")
     use_llm_weights: bool = Field(default=True, alias="USE_LLM_WEIGHTS")  # Enable/disable LLM weight determination
