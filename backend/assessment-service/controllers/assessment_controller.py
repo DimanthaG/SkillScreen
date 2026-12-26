@@ -1,6 +1,7 @@
 from fastapi import APIRouter, HTTPException, Body
 from pydantic import BaseModel, Field
 from typing import Optional, Dict
+import asyncio
 from services.assessment_service import AssessmentService
 from repositories.assessment_repository import AssessmentRepository
 import sys
@@ -104,24 +105,25 @@ def _build_generation_response(status: str, interview_id: str, result: dict = No
     return response
 
 
+def _fetch_assessment(interview_id: str) -> Optional[dict]:
+    with UnitOfWork() as uow:
+        return AssessmentRepository(uow).get_assessment(interview_id)
+
+
 async def _get_or_generate_assessment(interview_id: str) -> AssessmentResultResponse:
     """Get existing assessment or generate new one"""
-    with UnitOfWork() as uow:
-        repo = AssessmentRepository(uow)
-        assessment = repo.get_assessment(interview_id)
-
-        if assessment:
-            return _build_assessment_response(assessment)
+    assessment = await asyncio.to_thread(_fetch_assessment, interview_id)
+    if assessment:
+        return _build_assessment_response(assessment)
 
     # Assessment doesn't exist - generate on-demand
     result = await assessment_service.generate_assessment(interview_id)
 
-    if result['status'] in ['success', 'rejected_cheating']:
+    # 'already_exists': a concurrent request or the scheduler created it first
+    if result['status'] in ['success', 'rejected_cheating', 'already_exists']:
         # Fetch the newly created assessment
-        with UnitOfWork() as uow:
-            repo = AssessmentRepository(uow)
-            assessment = repo.get_assessment(interview_id)
-            return _build_assessment_response(assessment)
+        assessment = await asyncio.to_thread(_fetch_assessment, interview_id)
+        return _build_assessment_response(assessment)
     elif result['status'] == 'incomplete':
         raise HTTPException(
             status_code=202,
@@ -163,7 +165,7 @@ async def start_assessment(interview_id: str):
 
 
 @router.get("/status/{interview_id}", response_model=AssessmentStatusResponse)
-async def get_assessment_status(interview_id: str):
+def get_assessment_status(interview_id: str):
     """
     Check assessment status for an interview
     
@@ -229,7 +231,7 @@ async def get_assessment_by_interview(interview_id: str):
 
 
 @router.get("/scores/{interview_id}", response_model=ScoreBreakdownResponse)
-async def get_detailed_scores(interview_id: str):
+def get_detailed_scores(interview_id: str):
     """
     Get detailed score breakdown for an interview
     
@@ -289,6 +291,23 @@ async def get_detailed_scores(interview_id: str):
         raise HTTPException(status_code=500, detail=f"Error retrieving scores: {str(e)}")
 
 
+def _find_latest_completed_interview(candidate_id: str) -> Optional[str]:
+    """Find the most recent completed interview for a candidate"""
+    from sqlalchemy import select, and_
+    from repositories.assessment_repository import interviews_table
+
+    query = select(interviews_table.c.id).where(
+        and_(
+            interviews_table.c.candidate_id == candidate_id,
+            interviews_table.c.status == 'completed'
+        )
+    ).order_by(interviews_table.c.completed_at.desc()).limit(1)
+
+    with UnitOfWork() as uow:
+        result = uow.session.execute(query).fetchone()
+        return str(result.id) if result else None
+
+
 @router.get("/candidate/{candidate_id}", response_model=AssessmentResultResponse)
 async def get_or_generate_assessment_for_candidate(candidate_id: str):
     """
@@ -303,27 +322,13 @@ async def get_or_generate_assessment_for_candidate(candidate_id: str):
     Returns complete assessment data
     """
     try:
-        with UnitOfWork() as uow:
-            # Find the most recent completed interview for this candidate
-            from sqlalchemy import select, and_
-            from repositories.assessment_repository import interviews_table
+        interview_id = await asyncio.to_thread(_find_latest_completed_interview, candidate_id)
 
-            query = select(interviews_table).where(
-                and_(
-                    interviews_table.c.candidate_id == candidate_id,
-                    interviews_table.c.status == 'completed'
-                )
-            ).order_by(interviews_table.c.completed_at.desc()).limit(1)
-
-            result = uow.session.execute(query).fetchone()
-
-            if not result:
-                raise HTTPException(
-                    status_code=404,
-                    detail="No completed interview found for this candidate"
-                )
-
-            interview_id = str(result.id)
+        if not interview_id:
+            raise HTTPException(
+                status_code=404,
+                detail="No completed interview found for this candidate"
+            )
 
         return await _get_or_generate_assessment(interview_id)
 
