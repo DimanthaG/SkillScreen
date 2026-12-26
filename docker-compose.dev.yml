@@ -156,7 +156,7 @@ services:
       dockerfile: Dockerfile.dev
     container_name: text-service
     ports:
-      - "8001:8080"
+      - "127.0.0.1:8001:8080"
     environment:
       - PORT=8080
       - HOST=0.0.0.0

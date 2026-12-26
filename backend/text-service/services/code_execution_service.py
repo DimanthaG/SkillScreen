@@ -17,8 +17,19 @@ import logging
 
 from utils.logger import log_info, log_error, log_warning
 
+
+def local_execution_enabled() -> bool:
+    """Off unless ENABLE_LOCAL_CODE_EXECUTION=true.
+
+    This service runs submitted code as a plain subprocess: no container, no
+    memory limit, no network isolation, and with this process's environment
+    (database URL, API keys). coding-service runs candidate code in Judge0.
+    """
+    return os.getenv("ENABLE_LOCAL_CODE_EXECUTION", "").strip().lower() == "true"
+
+
 class CodeExecutionService:
-    """Service for executing code in sandboxed environments"""
+    """Runs code as a local subprocess. NOT sandboxed; see local_execution_enabled()."""
     
     def __init__(self):
         self.supported_languages = {
@@ -65,6 +76,16 @@ class CodeExecutionService:
         timeout: int = None
     ) -> Dict[str, Any]:
         """Execute code with optional test cases"""
+        
+        if not local_execution_enabled():
+            log_warning("Code execution refused: ENABLE_LOCAL_CODE_EXECUTION is not set")
+            return {
+                'success': False,
+                'error': 'Code execution is disabled on this service',
+                'output': '',
+                'execution_time': 0,
+                'test_results': []
+            }
         
         if language not in self.supported_languages:
             return {

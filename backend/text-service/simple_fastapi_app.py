@@ -17,7 +17,7 @@ import aiofiles
 
 # Import code execution service
 try:
-    from services.code_execution_service import code_execution_service
+    from services.code_execution_service import code_execution_service, local_execution_enabled
     CODE_EXECUTION_AVAILABLE = True
 except ImportError:
     CODE_EXECUTION_AVAILABLE = False
@@ -254,8 +254,8 @@ async def health_check():
 # Code execution endpoints
 @app.post("/api/code/execute")
 async def execute_code(request: Dict[str, Any]):
-    """Execute code in sandboxed environment"""
-    if not CODE_EXECUTION_AVAILABLE:
+    """Run code on this host. Not sandboxed, so off unless ENABLE_LOCAL_CODE_EXECUTION=true."""
+    if not CODE_EXECUTION_AVAILABLE or not local_execution_enabled():
         raise HTTPException(status_code=503, detail="Code execution service not available")
     
     try:
