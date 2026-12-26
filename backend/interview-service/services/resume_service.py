@@ -1,4 +1,7 @@
 import logging
+import re
+from concurrent.futures import ThreadPoolExecutor
+from starlette.concurrency import run_in_threadpool
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,7 +12,7 @@ import uuid
 from services.file_processor import FileProcessor
 from services.text_extractor import TextExtractor
 from services.email_extractor import EmailExtractor
-from services.azure_resume_storage import AzureResumeStorage
+from services.azure_resume_storage import AzureResumeStorage, redact_query
 # Import local candidate service
 from services.candidate_service import CandidateService
 
@@ -19,6 +22,49 @@ from db import DBFactory
 
 logger = logging.getLogger(__name__)
 
+# Shared by all requests. Kept below DBFactory's pool_size of 5.
+UPLOAD_WORKERS = 4
+_upload_pool = ThreadPoolExecutor(max_workers=UPLOAD_WORKERS, thread_name_prefix="resume-upload")
+
+# Common technical skills, matched as whole words and reported in this order
+SKILL_KEYWORDS = [
+    'python', 'java', 'javascript', 'typescript', 'react', 'angular', 'vue',
+    'node.js', 'express', 'django', 'flask', 'fastapi', 'spring', 'laravel',
+    'sql', 'postgresql', 'mysql', 'mongodb', 'redis', 'elasticsearch',
+    'aws', 'azure', 'gcp', 'docker', 'kubernetes', 'terraform',
+    'git', 'github', 'gitlab', 'jenkins', 'ci/cd', 'devops',
+    'machine learning', 'ai', 'tensorflow', 'pytorch', 'scikit-learn',
+    'html', 'css', 'bootstrap', 'tailwind', 'sass', 'less',
+    'rest api', 'graphql', 'microservices', 'agile', 'scrum',
+    'linux', 'unix', 'bash', 'powershell', 'shell scripting',
+    'c++', 'c#', '.net', 'php', 'ruby', 'go', 'rust', 'swift',
+    'android', 'ios', 'react native', 'flutter', 'xamarin'
+]
+
+# Other spellings that count as the same skill
+_SKILL_PATTERNS = {
+    'react': r'react(?:\.?js)?',
+    'angular': r'angular(?:\.?js)?',
+    'vue': r'vue(?:\.?js)?',
+    'express': r'express(?:\.?js)?',
+    'node.js': r'node\.?js',
+    'go': r'go(?:lang)?',
+    'rest api': r'rest(?:ful)? apis?',
+}
+
+
+def _compile_skill(skill: str) -> re.Pattern:
+    body = _SKILL_PATTERNS.get(skill, re.escape(skill))
+    if skill == '.net':
+        # ".net", "ASP.NET" and "VB.NET", but not the end of "name@company.net"
+        return re.compile(r'(?:(?<![\w.@-])|(?<=asp)|(?<=vb))\.net(?![a-z])')
+    # Trailing digits are allowed so "Python3", "HTML5" and "C++17" still match
+    end = r'(?![a-z_+#])' if skill in ('c++', 'c#') else r'(?![a-z_])'
+    return re.compile(r'(?<![a-z0-9_])' + body + end)
+
+
+_SKILL_REGEXES = [(skill, _compile_skill(skill)) for skill in SKILL_KEYWORDS]
+
 
 class ResumeService:
     """Main service for handling resume uploads and processing"""
@@ -27,7 +73,6 @@ class ResumeService:
         self.file_processor = FileProcessor()
         self.text_extractor = TextExtractor()
         self.email_extractor = EmailExtractor()
-        self.candidate_service = CandidateService()
         self.azure_storage = AzureResumeStorage()
     
     
@@ -40,11 +85,10 @@ class ResumeService:
             
             logger.info(f"Processing {len(files)} files for upload {upload_id}")
             
-            # Process all files
-            processed_files = await self._process_all_files(files, upload_path, upload_id)
-            
-            # Save candidates to database
-            saved_candidates = self._save_candidates_to_database(processed_files, organization_id)
+            # Read and save the uploads on the event loop, then do the blocking work in a thread
+            staged_files = [await self._stage_file(file, upload_path) for file in files]
+            processed_files, saved_candidates = await run_in_threadpool(
+                self._process_staged_files, staged_files, upload_path, organization_id)
             
             # Prepare response data
             response_data = self._prepare_response_data(upload_id, files, processed_files, saved_candidates)
@@ -62,30 +106,39 @@ class ResumeService:
                 "data": None
             }
     
-    async def _process_all_files(self, files: List[Any], upload_path: Path, upload_id: str) -> List[Dict[str, Any]]:
-        """Process all uploaded files"""
+    def _process_staged_files(self, staged_files, upload_path: Path, organization_id: str):
+        """Parse saved files and save their candidates (blocking)"""
         processed_files = []
         
-        for file in files:
-            file_result = await self._process_single_file(file, upload_path, upload_id)
-            if file_result:
+        # Parsing is pure Python (GIL bound) and takes milliseconds, so it stays serial
+        for file_result, file_type in staged_files:
+            if file_result["status"] == "failed":
                 processed_files.append(file_result)
+            elif file_type == "zip":
+                processed_files.extend(self._process_zip_file(file_result, upload_path))
+            else:
+                processed_files.append(self._process_resume_file_sync(file_result, file_result["file_path"]))
         
-        return processed_files
+        return processed_files, self._save_candidates_to_database(processed_files, organization_id)
     
     def _save_candidates_to_database(self, processed_files: List[Dict[str, Any]], organization_id: str) -> List[Dict[str, Any]]:
         """Save candidates to database"""
-        saved_candidates = []
         logger.info(f"Checking {len(processed_files)} files for candidate saving...")
         
+        # Rows are created one at a time in upload order, so the first of two
+        # resumes with the same email is always the one that is kept
+        created = []
         for file_result in processed_files:
             if self._should_save_candidate(file_result):
                 candidate_data = self._prepare_candidate_data(file_result, organization_id)
-                save_result = self._save_single_candidate(candidate_data, file_result)
-                if save_result:
-                    saved_candidates.append(save_result)
+                candidate = self._save_single_candidate(candidate_data, file_result)
+                if candidate:
+                    created.append((candidate, candidate_data, file_result))
         
-        return saved_candidates
+        # Uploads and follow-up writes are independent; each call opens its own DB sessions
+        list(_upload_pool.map(lambda item: self._finish_candidate(*item), created))
+        
+        return [candidate for candidate, _, _ in created]
     
     def _should_save_candidate(self, file_result: Dict[str, Any]) -> bool:
         """Check if a file result should be saved as a candidate"""
@@ -115,48 +168,55 @@ class ResumeService:
         }
     
     def _save_single_candidate(self, candidate_data: Dict[str, Any], file_result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Save a single candidate to database, upload resume to Azure, and create interview record"""
+        """Create the candidate row for one file"""
         logger.info(f"File: {file_result.get('filename')}, Status: {file_result.get('status')}, Name: {file_result.get('extracted_name')}, Emails: {file_result.get('extracted_emails')}")
         
-        result = self.candidate_service.create_candidate(candidate_data)
+        try:
+            # CandidateService holds a DB session, so it is never shared
+            result = CandidateService().create_candidate(candidate_data)
+        except Exception as e:
+            result = {"success": False, "error": str(e), "data": None}
         
         if result['success']:
             candidate_id = result['data']['id']
             file_result['id'] = candidate_id
             logger.info(f"Saved candidate: {file_result['extracted_name']} - {file_result['extracted_emails'][0]} with ID: {candidate_id}")
-            
-            # Upload resume to Azure Blob Storage
-            try:
-                file_content = file_result.get('file_content')
-                filename = file_result.get('filename')
-                
-                if file_content and filename:
-                    azure_url = self.azure_storage.upload_resume(
-                        file_content=file_content,
-                        candidate_id=candidate_id,
-                        filename=filename
-                    )
-                    logger.info(f"Uploaded resume to Azure: {azure_url}")
-                    
-                    # Update candidate record with Azure URL
-                    self._update_candidate_resume_url(candidate_id, azure_url)
-                else:
-                    logger.warning(f"No file content available for Azure upload for candidate {candidate_id}")
-            except Exception as e:
-                logger.error(f"Failed to upload resume to Azure for candidate {candidate_id}: {str(e)}")
-                # Don't fail the whole process if Azure upload fails
-            
-            # Create interview record automatically
-            try:
-                self._create_interview_for_candidate(result['data'], candidate_data.get('organization_id'))
-            except Exception as e:
-                logger.error(f"Failed to create interview record for candidate {candidate_id}: {str(e)}")
-                # Don't fail the whole process if interview creation fails
-            
             return result['data']
-        else:
-            self._handle_candidate_save_error(result, file_result)
-            return None
+        
+        self._handle_candidate_save_error(result, file_result)
+        return None
+    
+    def _finish_candidate(self, candidate: Dict[str, Any], candidate_data: Dict[str, Any], file_result: Dict[str, Any]) -> None:
+        """Upload the resume to Azure and create the interview record"""
+        candidate_id = candidate['id']
+        
+        # Upload resume to Azure Blob Storage
+        try:
+            file_content = file_result.get('file_content')
+            filename = file_result.get('filename')
+            
+            if file_content and filename:
+                azure_url = self.azure_storage.upload_resume(
+                    file_content=file_content,
+                    candidate_id=candidate_id,
+                    filename=Path(filename).name
+                )
+                logger.info(f"Uploaded resume to Azure: {redact_query(azure_url)}")
+                
+                # Update candidate record with Azure URL
+                self._update_candidate_resume_url(candidate_id, azure_url)
+            else:
+                logger.warning(f"No file content available for Azure upload for candidate {candidate_id}")
+        except Exception as e:
+            logger.error(f"Failed to upload resume to Azure for candidate {candidate_id}: {redact_query(str(e))}")
+            # Don't fail the whole process if Azure upload fails
+        
+        # Create interview record automatically
+        try:
+            self._create_interview_for_candidate(candidate, candidate_data.get('organization_id'))
+        except Exception as e:
+            logger.error(f"Failed to create interview record for candidate {candidate_id}: {str(e)}")
+            # Don't fail the whole process if interview creation fails
     
     def _update_candidate_resume_url(self, candidate_id: str, azure_url: str) -> None:
         """Update candidate record with Azure resume URL"""
@@ -171,7 +231,7 @@ class ResumeService:
             finally:
                 session.close()
         except Exception as e:
-            logger.error(f"Failed to update candidate resume URL: {str(e)}")
+            logger.error(f"Failed to update candidate resume URL: {redact_query(str(e))}")
     
     def _create_interview_for_candidate(self, candidate_data: Dict[str, Any], organization_id: Optional[str]) -> None:
         """Create an interview record automatically when a candidate is created"""
@@ -252,8 +312,9 @@ class ResumeService:
             "timestamp": datetime.now().isoformat()
         }
     
-    async def _process_single_file(self, file: Any, upload_path: Path, upload_id: str) -> Optional[Dict[str, Any]]:
-        """Process a single uploaded file"""
+    async def _stage_file(self, file: Any, upload_path: Path):
+        """Read, validate and save one upload. Returns (file_result, file_type)"""
+        file_content = b""
         try:
             filename = file.filename
             file_content = await file.read()
@@ -269,10 +330,11 @@ class ResumeService:
                     "status": "failed",
                     "error": validation["error"],
                     "size": len(file_content)
-                }
+                }, None
             
-            # Save file
-            save_result = await self.file_processor.save_file(file_content, filename, upload_path)
+            # Save file (never outside upload_path, never over another upload)
+            disk_name = self.file_processor.unique_name(upload_path, filename)
+            save_result = await self.file_processor.save_file(file_content, disk_name, upload_path)
             if not save_result["success"]:
                 logger.error(f"Failed to save file: {save_result['error']}")
                 return {
@@ -280,23 +342,16 @@ class ResumeService:
                     "status": "failed",
                     "error": save_result["error"],
                     "size": len(file_content)
-                }
+                }, None
             
-            file_result = {
+            return {
                 "filename": filename,
                 "url": save_result["url"],
                 "size": save_result["size"],
                 "status": "processed",
                 "file_content": file_content,  # Store for Azure upload
                 "file_path": save_result["file_path"]  # Store local path
-            }
-            
-            # Handle ZIP files
-            if validation["file_type"] == "zip":
-                return self._process_zip_file(file_result, upload_path)
-            
-            # Process resume file
-            return self._process_resume_file_sync(file_result, save_result["file_path"])
+            }, validation["file_type"]
             
         except Exception as e:
             logger.error(f"Error processing file {file.filename}: {str(e)}")
@@ -304,35 +359,26 @@ class ResumeService:
                 "filename": file.filename,
                 "status": "failed",
                 "error": str(e),
-                "size": len(file_content) if 'file_content' in locals() else 0
-            }
+                "size": len(file_content)
+            }, None
     
-    def _process_zip_file(self, file_result: Dict[str, Any], upload_path: Path) -> Dict[str, Any]:
-        """Process ZIP file and extract individual files"""
+    def _process_zip_file(self, file_result: Dict[str, Any], upload_path: Path) -> List[Dict[str, Any]]:
+        """Return one result per resume in the ZIP, or the ZIP's own result if there are none"""
         try:
-            zip_path = Path(file_result["url"].replace("/temp/resumes/", "temp/resumes/"))
+            extracted_files = self.file_processor.extract_zip_files(Path(file_result["file_path"]), upload_path)
             
-            # Extract files from ZIP
-            extracted_files = self.file_processor.extract_zip_files(zip_path, upload_path)
+            processed_files = [
+                f if f["status"] == "failed" else self._process_resume_file_sync(f, f["file_path"])
+                for f in extracted_files
+            ]
             
-            # Process each extracted file
-            processed_files = []
-            
-            for extracted_file in extracted_files:
-                if self.text_extractor.is_text_extractable(extracted_file["file_path"]):
-                    processed_file = self._process_resume_file_sync(extracted_file, extracted_file["file_path"])
-                    if processed_file:
-                        processed_files.append(processed_file)
-            
-            # ZIP files are processed, no additional fields needed
-            
-            return file_result
+            return processed_files or [file_result]
             
         except Exception as e:
             logger.error(f"Error processing ZIP file: {str(e)}")
             file_result["status"] = "failed"
             file_result["error"] = str(e)
-            return file_result
+            return [file_result]
     
     def _process_resume_file_sync(self, file_result: Dict[str, Any], file_path: str) -> Dict[str, Any]:
         """Process individual resume file and extract information"""
@@ -385,8 +431,6 @@ class ResumeService:
     
     def _parse_resume_data(self, text: str) -> Dict[str, Any]:
         """Parse resume text to extract skills, experience, education, and projects"""
-        import re
-        
         result = {
             "skills": [],
             "experience": [],
@@ -397,26 +441,7 @@ class ResumeService:
         text_lower = text.lower()
         
         # Extract skills (common technical skills)
-        skills_keywords = [
-            'python', 'java', 'javascript', 'typescript', 'react', 'angular', 'vue',
-            'node.js', 'express', 'django', 'flask', 'fastapi', 'spring', 'laravel',
-            'sql', 'postgresql', 'mysql', 'mongodb', 'redis', 'elasticsearch',
-            'aws', 'azure', 'gcp', 'docker', 'kubernetes', 'terraform',
-            'git', 'github', 'gitlab', 'jenkins', 'ci/cd', 'devops',
-            'machine learning', 'ai', 'tensorflow', 'pytorch', 'scikit-learn',
-            'html', 'css', 'bootstrap', 'tailwind', 'sass', 'less',
-            'rest api', 'graphql', 'microservices', 'agile', 'scrum',
-            'linux', 'unix', 'bash', 'powershell', 'shell scripting',
-            'c++', 'c#', '.net', 'php', 'ruby', 'go', 'rust', 'swift',
-            'android', 'ios', 'react native', 'flutter', 'xamarin'
-        ]
-        
-        found_skills = []
-        for skill in skills_keywords:
-            if skill in text_lower:
-                found_skills.append(skill.title())
-        
-        result["skills"] = list(set(found_skills))  # Remove duplicates
+        result["skills"] = [skill.title() for skill, regex in _SKILL_REGEXES if regex.search(text_lower)]
         
         # Extract experience (look for date patterns and job titles)
         experience_pattern = re.compile(
