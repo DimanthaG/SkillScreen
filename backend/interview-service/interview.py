@@ -22,6 +22,8 @@ from services.email_service import EmailService
 
 # Import repositories and models
 from repository.interview_repository import InterviewRepository
+from repository.candidate_repository import CandidateRepository
+from repository.job_position_repository import JobPositionRepository
 from models.interview import Interview
 
 # Load environment variables
@@ -160,7 +162,7 @@ async def save_session_transcript(session_id: str, request: Request):
 # ========================================
 
 @app.get("/api/interviews")
-async def get_all_interviews(organization_id: str = None, limit: int = 100, offset: int = 0):
+def get_all_interviews(organization_id: str = None, limit: int = 100, offset: int = 0):
     """Get all interviews from the database"""
     try:
         session = DBFactory.get_session()
@@ -169,36 +171,38 @@ async def get_all_interviews(organization_id: str = None, limit: int = 100, offs
             interviews = interview_repo.get_all_interviews(organization_id=organization_id, limit=limit, offset=offset)
             
             # Convert to dict format with candidate info if available
-            interviews_data = []
             logger.info(f"Fetching interviews for organization_id: {organization_id}")
-            for interview in interviews:
-                interview_dict = interview.to_dict()
-                logger.info(f"Found interview: {interview.id}, org_id: {interview.organization_id}")
-                
-                # Try to get candidate info if candidate_id exists
-                if interview.candidate_id:
-                    try:
-                        from repository.candidate_repository import CandidateRepository
-                        candidate_repo = CandidateRepository(session)
-                        candidate = candidate_repo.get_candidate_by_id(str(interview.candidate_id))
-                        if candidate:
-                            interview_dict['candidate_name'] = candidate.full_name
-                            interview_dict['candidate_email'] = candidate.email
-                    except Exception as e:
-                        logger.warning(f"Could not fetch candidate info for interview {interview.id}: {e}")
-
-                # Try to get job position info if job_position_id exists
-                if interview.job_position_id:
-                    try:
-                        from repository.job_position_repository import JobPositionRepository
-                        job_repo = JobPositionRepository(session)
-                        job_pos = job_repo.get_job_position_by_id(str(interview.job_position_id))
-                        if job_pos:
-                            interview_dict['job_position_title'] = job_pos.title
-                    except Exception as e:
-                        logger.warning(f"Could not fetch job position info for interview {interview.id}: {e}")
-                
-                interviews_data.append(interview_dict)
+            # Serialize before the lookups: a rollback there would expire the loaded rows
+            interviews_data = [interview.to_dict() for interview in interviews]
+            for interview_dict in interviews_data:
+                logger.info(f"Found interview: {interview_dict['id']}, org_id: {interview_dict['organization_id']}")
+            
+            # One query for all candidates and one for all job positions
+            candidates = {}
+            try:
+                candidates = CandidateRepository(session).get_candidates_by_ids(
+                    {d['candidate_id'] for d in interviews_data if d['candidate_id']})
+            except Exception as e:
+                logger.warning(f"Could not fetch candidate info for interviews: {e}")
+                session.rollback()
+            candidate_info = {key: (c.full_name, c.email) for key, c in candidates.items()}
+            
+            job_positions = {}
+            try:
+                job_positions = JobPositionRepository(session).get_job_positions_by_ids(
+                    {d['job_position_id'] for d in interviews_data if d['job_position_id']})
+            except Exception as e:
+                logger.warning(f"Could not fetch job position info for interviews: {e}")
+                session.rollback()
+            job_titles = {key: j.title for key, j in job_positions.items()}
+            
+            for interview_dict in interviews_data:
+                if interview_dict['candidate_id'] in candidate_info:
+                    name, email = candidate_info[interview_dict['candidate_id']]
+                    interview_dict['candidate_name'] = name
+                    interview_dict['candidate_email'] = email
+                if interview_dict['job_position_id'] in job_titles:
+                    interview_dict['job_position_title'] = job_titles[interview_dict['job_position_id']]
             
             return create_response({
                 "interviews": interviews_data,
@@ -211,7 +215,7 @@ async def get_all_interviews(organization_id: str = None, limit: int = 100, offs
         raise HTTPException(status_code=500, detail=f"Failed to fetch interviews: {str(e)}")
 
 @app.get("/api/interviews/{interview_id}")
-async def get_interview(interview_id: str):
+def get_interview(interview_id: str):
     """Get a specific interview by ID"""
     try:
         session = DBFactory.get_session()

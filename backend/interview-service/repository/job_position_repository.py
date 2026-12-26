@@ -37,6 +37,18 @@ class JobPositionRepository:
             )
         ).first()
     
+    def get_job_positions_by_ids(self, job_position_ids) -> Dict[str, JobPosition]:
+        """Get job positions for many IDs in one query, keyed by ID string"""
+        if not job_position_ids:
+            return {}
+        rows = self.session.query(JobPosition).filter(
+            and_(
+                JobPosition.id.in_([uuid.UUID(i) for i in job_position_ids]),
+                JobPosition.deleted_at.is_(None)
+            )
+        ).all()
+        return {str(row.id): row for row in rows}
+    
     def get_job_positions_by_organization(
         self, 
         organization_id: str, 
