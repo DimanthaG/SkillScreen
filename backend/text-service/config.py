@@ -41,7 +41,7 @@ class Config:
             },
             "llm": {
                 "api_key": os.getenv("GEMINI_API_KEY", ""),
-                "model_name": "models/gemini-2.5-flash",
+                "model_name": "models/gemini-3.8-flash",
                 "temperature": 1.0,
                 "max_tokens": 200,
                 "timeout": 30

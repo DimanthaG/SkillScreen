@@ -6,14 +6,58 @@ Addresses AI bias and hallucination through multi-LLM consensus
 
 import os
 import json
+import time
 import asyncio
 import aiohttp
 from typing import Dict, List, Optional, Any, Tuple
-import google.generativeai as genai
 from datetime import datetime
 import logging
 
 from utils.logger import log_info, log_error, log_warning
+
+DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash'
+DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b'
+DEFAULT_MISTRAL_MODEL = 'mistral-medium-latest'
+
+LLM_TIMEOUT = aiohttp.ClientTimeout(total=30, sock_connect=5)
+SERPAPI_TIMEOUT = aiohttp.ClientTimeout(total=10, sock_connect=5)
+# How long a provider is skipped after it rejects the key or the model
+PROVIDER_COOLDOWN_SECONDS = 300
+
+# One pooled session per event loop (an aiohttp session cannot be shared across loops)
+_http_sessions: Dict[asyncio.AbstractEventLoop, aiohttp.ClientSession] = {}
+
+
+def _get_http_session() -> aiohttp.ClientSession:
+    loop = asyncio.get_running_loop()
+    session = _http_sessions.get(loop)
+    if session is None or session.closed:
+        for stale in [other for other in list(_http_sessions) if other.is_closed()]:
+            _http_sessions.pop(stale).detach()
+        session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(keepalive_timeout=120),
+            cookie_jar=aiohttp.DummyCookieJar(),
+            trust_env=True,  # honour HTTPS_PROXY, as the Gemini SDK did
+        )
+        _http_sessions[loop] = session
+    return session
+
+
+async def close_http_sessions():
+    """Close the pooled session of the running event loop (call at shutdown)"""
+    session = _http_sessions.pop(asyncio.get_running_loop(), None)
+    if session is not None:
+        await session.close()
+
+
+def _setting(name: str, default: str = '') -> str:
+    """Read a setting from the environment or the .config file"""
+    try:
+        from utils.config_loader import get_config
+        value = get_config(name)
+    except Exception:
+        value = None
+    return (value or os.getenv(name) or default).strip()
 
 class EnhancedLLMService:
     """Enhanced service for LLM-powered question generation using multiple APIs with fallback and bias mitigation"""
@@ -24,18 +68,26 @@ class EnhancedLLMService:
     LLM_MISTRAL = 'mistral'
 
     def __init__(self):
-        # Primary LLM: Gemini
+        # Primary LLM: Gemini (gemini_model is the model name once a key is configured)
         self.gemini_model = None
+        self.gemini_api_key = None
+        self.gemini_base_url = "https://generativelanguage.googleapis.com/v1beta"
         
         # Fallback LLMs
         self.groq_api_key = None
         self.groq_base_url = "https://api.groq.com/openai/v1"
+        self.groq_model = _setting('GROQ_MODEL_NAME', DEFAULT_GROQ_MODEL)
         
         self.mistral_api_key = None
         self.mistral_base_url = "https://api.mistral.ai/v1"
+        self.mistral_model = _setting('MISTRAL_MODEL_NAME', DEFAULT_MISTRAL_MODEL)
         
         # SerpApi for industry trends
         self.serpapi_key = None
+        self.serpapi_url = "https://serpapi.com/search"
+        
+        # provider -> time.monotonic() until which it is skipped
+        self._disabled_until: Dict[str, float] = {}
         
         # LLM Priority Order: Gemini (primary) -> Groq -> Mistral
         self.llm_priority = [self.LLM_GEMINI, self.LLM_GROQ, self.LLM_MISTRAL]
@@ -45,25 +97,17 @@ class EnhancedLLMService:
         self._initialize_apis()
     
     def _get_gemini_model_name(self) -> str:
-        """Get Gemini model name from config.json, environment, or use fallback"""
-        try:
-            config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'config.json')
-            if os.path.exists(config_path):
+        """Gemini model name: environment/.config first, then config.json, then the default"""
+        model_name = _setting('GEMINI_MODEL_NAME')
+        if not model_name:
+            try:
+                config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'config.json')
                 with open(config_path, 'r') as f:
-                    config = json.load(f)
-                    model_name = config.get('llm', {}).get('model_name', '')
-                    if model_name:
-                        model_name = model_name.replace('models/', '').strip()
-                        if model_name:
-                            return model_name
-        except Exception:
-            pass
+                    model_name = json.load(f).get('llm', {}).get('model_name', '')
+            except Exception:
+                pass
         
-        model_name = os.getenv('GEMINI_MODEL_NAME', 'gemini-2.5-flash')
-        if model_name.startswith('models/'):
-            model_name = model_name.replace('models/', '')
-        
-        return model_name.strip() if model_name.strip() else 'gemini-2.5-flash'
+        return model_name.replace('models/', '').strip() or DEFAULT_GEMINI_MODEL
     
     def _initialize_apis(self):
         """Initialize all available APIs"""
@@ -90,43 +134,17 @@ class EnhancedLLMService:
             
             # Initialize Gemini (Primary LLM)
             if gemini_key:
-                genai.configure(api_key=gemini_key)
-                
-                models_to_try = [
-                    'gemini-2.5-flash',
-                    'gemini-2.0-flash',
-                    'gemini-2.5-pro',
-                    'gemini-2.0-flash-001',
-                    'gemini-pro',
-                    'gemini-1.5-pro',
-                ]
-                
-                model_name = self._get_gemini_model_name()
-                if model_name and model_name not in models_to_try:
-                    models_to_try.insert(0, model_name)
-                
-                for model in models_to_try:
-                    try:
-                        log_info(f"[INIT] Attempting to initialize Gemini model: {model}")
-                        self.gemini_model = genai.GenerativeModel(model)
-                        log_info(f"[OK] Google Gemini initialized successfully as PRIMARY LLM with model: {model}")
-                        self.available_llms.append(self.LLM_GEMINI)
-                        break
-                    except Exception as e:
-                        error_msg = str(e)
-                        if '404' in error_msg or 'not found' in error_msg.lower():
-                            continue
-                        continue
-                
-                if not self.gemini_model:
-                    log_warning("[WARNING] Could not initialize any Gemini model")
+                self.gemini_api_key = gemini_key
+                self.gemini_model = self._get_gemini_model_name()
+                self.available_llms.append(self.LLM_GEMINI)
+                log_info(f"[OK] Google Gemini configured as PRIMARY LLM with model: {self.gemini_model}")
             else:
                 log_warning("[WARNING] GEMINI_API_KEY not found - Gemini will not be available")
             
             # Initialize Groq (Fallback LLM - Llama 3)
             self.groq_api_key = groq_key
             if self.groq_api_key:
-                log_info("[OK] Groq API (Llama 3) configured as FALLBACK LLM")
+                log_info(f"[OK] Groq API configured as FALLBACK LLM with model: {self.groq_model}")
                 self.available_llms.append(self.LLM_GROQ)
             else:
                 log_warning("[WARNING] GROQ_API_KEY not found - Groq will not be available")
@@ -142,7 +160,7 @@ class EnhancedLLMService:
             # Initialize SerpApi
             self.serpapi_key = serpapi_key
             if self.serpapi_key:
-                log_info(f"[OK] SerpApi configured (Key: {self.serpapi_key[:20]}...)")
+                log_info("[OK] SerpApi configured")
             else:
                 log_warning("[WARNING] SERPAPI_KEY not found")
             
@@ -272,9 +290,22 @@ class EnhancedLLMService:
             return None
     
     async def _generate_with_groq(self, prompt: str) -> Optional[str]:
-        """Generate response using Groq API (Llama 3)"""
-        if not self.groq_api_key:
+        """Generate response using Groq API"""
+        if not self.groq_api_key or self._is_disabled(self.LLM_GROQ):
             return None
+        
+        data = {
+            "model": self.groq_model,
+            "messages": [
+                {"role": "system", "content": "You are a senior technical interviewer. Generate natural, conversational interview questions."},
+                {"role": "user", "content": prompt}
+            ],
+            "temperature": 0.7,
+            "max_tokens": 200
+        }
+        if self.groq_model.startswith("openai/gpt-oss"):
+            # Reasoning tokens count against max_tokens; 200 would often leave no answer
+            data.update(reasoning_effort="low", max_tokens=1024)
         
         return await self._make_llm_request(
             url=f"{self.groq_base_url}/chat/completions",
@@ -282,21 +313,13 @@ class EnhancedLLMService:
                 "Authorization": f"Bearer {self.groq_api_key}",
                 "Content-Type": "application/json"
             },
-            data={
-                "model": "llama-3.1-70b-versatile",
-                "messages": [
-                    {"role": "system", "content": "You are a senior technical interviewer. Generate natural, conversational interview questions."},
-                    {"role": "user", "content": prompt}
-                ],
-                "temperature": 0.7,
-                "max_tokens": 200
-            },
+            data=data,
             provider_name="Groq"
         )
     
     async def _generate_with_mistral(self, prompt: str) -> Optional[str]:
         """Generate response using Mistral API"""
-        if not self.mistral_api_key:
+        if not self.mistral_api_key or self._is_disabled(self.LLM_MISTRAL):
             return None
         
         return await self._make_llm_request(
@@ -306,7 +329,7 @@ class EnhancedLLMService:
                 "Content-Type": "application/json"
             },
             data={
-                "model": "mistral-medium",
+                "model": self.mistral_model,
                 "messages": [
                     {"role": "system", "content": "You are a senior technical interviewer. Generate natural, conversational interview questions."},
                     {"role": "user", "content": prompt}
@@ -317,53 +340,89 @@ class EnhancedLLMService:
             provider_name="Mistral"
         )
 
+    def _is_disabled(self, provider: str) -> bool:
+        return time.monotonic() < self._disabled_until.get(provider, 0)
+
+    def _redact(self, text: str) -> str:
+        for key in (self.gemini_api_key, self.groq_api_key, self.mistral_api_key, self.serpapi_key):
+            if key:
+                text = text.replace(key, '***')
+        return text
+
+    async def _send(self, method: str, url: str, timeout: aiohttp.ClientTimeout, **kwargs) -> Tuple[int, str]:
+        """Send a request on the pooled session and return (status, body)"""
+        for attempt in (1, 2):
+            try:
+                async with _get_http_session().request(method, url, timeout=timeout, **kwargs) as response:
+                    return response.status, await response.text()
+            except aiohttp.ServerDisconnectedError:
+                # The server may have closed an idle pooled connection; retry once
+                if attempt == 2:
+                    raise
+
+    def _handle_error_status(self, provider_name: str, status: int, body: str):
+        log_warning(f"[WARNING] {provider_name} API returned status {status}: {self._redact(body)[:500]}")
+        unusable = status in (401, 403, 404) or (status == 400 and any(
+            marker in body for marker in
+            ('model_decommissioned', 'model_not_found', 'invalid_model', 'API_KEY_INVALID')
+        ))
+        if unusable:
+            self._disabled_until[provider_name.lower()] = time.monotonic() + PROVIDER_COOLDOWN_SECONDS
+            log_warning(f"[WARNING] Skipping {provider_name} for {PROVIDER_COOLDOWN_SECONDS}s (check its API key and model name)")
+
     async def _make_llm_request(self, url: str, headers: Dict, data: Dict, provider_name: str) -> Optional[str]:
         """Generic helper for making LLM API requests"""
         try:
             log_info(f"[API CALL] Calling {provider_name} API for question generation...")
             
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, headers=headers, json=data, timeout=aiohttp.ClientTimeout(total=30)) as response:
-                    if response.status == 200:
-                        result = await response.json()
-                        if 'choices' in result and len(result['choices']) > 0:
-                            content = result['choices'][0].get('message', {}).get('content', '')
-                            if content:
-                                log_info(f"[API SUCCESS] {provider_name} API returned response (length: {len(content)})")
-                                return content
-                    else:
-                        error_text = await response.text()
-                        log_warning(f"[WARNING] {provider_name} API returned status {response.status}: {error_text}")
+            status, body = await self._send('POST', url, LLM_TIMEOUT, headers=headers, json=data)
+            if status == 200:
+                result = json.loads(body)
+                if 'choices' in result and len(result['choices']) > 0:
+                    content = result['choices'][0].get('message', {}).get('content', '')
+                    if content:
+                        log_info(f"[API SUCCESS] {provider_name} API returned response (length: {len(content)})")
+                        return content
+            else:
+                self._handle_error_status(provider_name, status, body)
             
             return None
         except Exception as e:
-            log_warning(f"[WARNING] {provider_name} API call failed: {e}")
+            log_warning(f"[WARNING] {provider_name} API call failed: {type(e).__name__}: {self._redact(str(e))}")
             return None
     
     async def _generate_with_gemini(self, prompt: str) -> Optional[str]:
-        """Generate response using Gemini model"""
+        """Generate response using the Gemini REST API"""
         try:
-            if not self.gemini_model:
+            if not self.gemini_model or self._is_disabled(self.LLM_GEMINI):
                 return None
             
             log_info("[API CALL] Calling Google Gemini API for question generation...")
             
-            loop = asyncio.get_event_loop()
-            response = await loop.run_in_executor(
-                None, 
-                lambda: self.gemini_model.generate_content(prompt)
+            status, body = await self._send(
+                'POST',
+                f"{self.gemini_base_url}/models/{self.gemini_model}:generateContent",
+                LLM_TIMEOUT,
+                headers={"x-goog-api-key": self.gemini_api_key},
+                json={"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
             )
+            if status != 200:
+                self._handle_error_status("Gemini", status, body)
+                return None
             
-            if response and response.text:
-                log_info(f"[API SUCCESS] Gemini API returned response (length: {len(response.text)})")
-                return response.text
+            candidates = json.loads(body).get('candidates') or [{}]
+            parts = candidates[0].get('content', {}).get('parts', [])
+            text = ''.join(p.get('text', '') for p in parts if not p.get('thought'))
+            
+            if text:
+                log_info(f"[API SUCCESS] Gemini API returned response (length: {len(text)})")
+                return text
             else:
                 log_warning("[API WARNING] Gemini API returned empty response")
                 return None
                 
         except Exception as e:
-            error_msg = str(e)
-            log_warning(f"[WARNING] Gemini API call failed: {error_msg}")
+            log_warning(f"[WARNING] Gemini API call failed: {type(e).__name__}: {self._redact(str(e))}")
             return None
     
     async def _validate_response(self, response: str, all_responses: List[Tuple[str, str]], question_type: str) -> str:
@@ -581,39 +640,38 @@ Return only the question text, no additional formatting or explanations.
             if job_skills:
                 search_query += f" {' '.join(job_skills[:2])}"
             
-            async with aiohttp.ClientSession() as session:
-                params = {
-                    'q': search_query,
-                    'api_key': self.serpapi_key,
-                    'num': 5,
-                    'engine': 'google'
-                }
+            params = {
+                'q': search_query,
+                'api_key': self.serpapi_key,
+                'num': 5,
+                'engine': 'google'
+            }
+            
+            status, body = await self._send('GET', self.serpapi_url, SERPAPI_TIMEOUT, params=params)
+            if status == 200:
+                data = json.loads(body)
+                log_info(f"[API SUCCESS] SerpApi returned {len(data.get('organic_results', []))} results")
                 
-                async with session.get('https://serpapi.com/search', params=params, timeout=aiohttp.ClientTimeout(total=10)) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        log_info(f"[API SUCCESS] SerpApi returned {len(data.get('organic_results', []))} results")
-                        
-                        if 'organic_results' in data and data['organic_results']:
-                            trends = []
-                            for result in data['organic_results'][:3]:
-                                title = result.get('title', '')
-                                snippet = result.get('snippet', '')
-                                if any(word in (title + ' ' + snippet).lower() for word in ['trend', 'future', '2025', '2024', 'latest', 'new', 'emerging', 'innovation']):
-                                    trend_text = title.split(' - ')[0] if ' - ' in title else title
-                                    if trend_text:
-                                        trends.append(trend_text[:100])
-                            
-                            if trends:
-                                result = ', '.join(trends[:2])
-                                log_info(f"[OK] Extracted industry trends: {result[:100]}...")
-                                return result
+                if 'organic_results' in data and data['organic_results']:
+                    trends = []
+                    for result in data['organic_results'][:3]:
+                        title = result.get('title', '')
+                        snippet = result.get('snippet', '')
+                        if any(word in (title + ' ' + snippet).lower() for word in ['trend', 'future', '2025', '2024', 'latest', 'new', 'emerging', 'innovation']):
+                            trend_text = title.split(' - ')[0] if ' - ' in title else title
+                            if trend_text:
+                                trends.append(trend_text[:100])
+                    
+                    if trends:
+                        result = ', '.join(trends[:2])
+                        log_info(f"[OK] Extracted industry trends: {result[:100]}...")
+                        return result
             
             log_warning("[WARNING] No trends found in SerpApi results")
             return "technology"
             
         except Exception as e:
-            log_warning(f"[WARNING] Could not fetch industry trends from SerpApi: {e}")
+            log_warning(f"[WARNING] Could not fetch industry trends from SerpApi: {type(e).__name__}: {self._redact(str(e))}")
             return "technology"
     
     async def _generate_enhanced_mock_question(
@@ -634,7 +692,10 @@ Return only the question text, no additional formatting or explanations.
             job_title = job_context.get('title', 'Position')
             job_skills = job_context.get('required_skills', [])
             
-            industry_trends = await self._get_industry_trends(job_title, job_skills)
+            # Only these mock question types mention trends; don't search for the others
+            industry_trends = "technology"
+            if question_type not in ('general', 'behavioral', 'theoretical', 'personal', 'practical'):
+                industry_trends = await self._get_industry_trends(job_title, job_skills)
             
             enhanced_questions = self._get_mock_questions_for_type(
                 question_type, candidate_context, job_context, industry_trends

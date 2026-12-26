@@ -356,16 +356,9 @@ Return only the personalized context text, no additional formatting."""
             
             # Use LLM to generate personalized context
             if llm_service and llm_service.gemini_model:
-                try:
-                    loop = asyncio.get_event_loop()
-                    response = await loop.run_in_executor(
-                        None,
-                        lambda: llm_service.gemini_model.generate_content(prompt)
-                    )
-                    if response and response.text:
-                        return response.text.strip()
-                except Exception as e:
-                    log_warning(f"LLM generation failed, using fallback: {e}")
+                response = await llm_service._generate_with_gemini(prompt)
+                if response:
+                    return response.strip()
             
             # Fallback personalized context
             return f"Based on your experience with {', '.join(candidate_skills[:3]) if candidate_skills else 'technical skills'} and the requirements for this {difficulty} level position, please solve the following coding challenge."

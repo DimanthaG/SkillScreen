@@ -24,7 +24,7 @@ except ImportError:
 
 # Import LLM service
 try:
-    from services.llm_service import llm_service
+    from services.llm_service import llm_service, close_http_sessions
     LLM_SERVICE_AVAILABLE = True
 except ImportError:
     LLM_SERVICE_AVAILABLE = False
@@ -94,6 +94,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.on_event("shutdown")
+async def close_llm_connections():
+    if LLM_SERVICE_AVAILABLE:
+        await close_http_sessions()
 
 # In-memory storage for testing
 candidates_db = {}
@@ -913,7 +918,9 @@ def generate_human_like_summary(session, candidate, job, avg_score):
     suggestions = []
     
     # Analyze responses for more specific feedback
-    response_analysis = analyze_responses(session['responses'])
+    response_analysis = analyze_responses(
+        [{'response_text': text} for text in session.get('response_history', [])]
+    )
     
     if avg_score >= 7.0:
         strengths = [
@@ -1027,7 +1034,7 @@ async def parse_resume(file: UploadFile = File(...)):
     """Parse resume file and extract candidate information"""
     try:
         # Parse resume using resume_parser
-        parsed_data = resume_parser.parse_resume_from_pdf(file.file)
+        parsed_data = await asyncio.to_thread(resume_parser.parse_resume_from_pdf, file.file)
         
         return {
             "success": True,
