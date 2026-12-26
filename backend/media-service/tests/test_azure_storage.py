@@ -12,7 +12,11 @@ from fakes import FakeContainer
 
 
 @pytest.fixture(autouse=True)
-def context(tmp_path):
+def context(tmp_path, monkeypatch):
+    # A private temp dir: other processes also write to the shared one.
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
     with make_app(True, tmp_path).app_context():
         yield
 
@@ -28,7 +32,6 @@ def test_merge_is_the_chunks_in_order_without_temp_files(container, copy_works):
     chunks = [os.urandom(500 + i) for i in range(40)]
     chunks[7] = b""
     fill(chunks)
-    before = set(os.listdir(tempfile.gettempdir()))
 
     merged = Azure.merge_chunks("iv", "name.webm", 40, "s1")
 
@@ -37,7 +40,7 @@ def test_merge_is_the_chunks_in_order_without_temp_files(container, copy_works):
     assert (merged.size, merged.checksum) == (len(expected), hashlib.sha256(expected).hexdigest())
     # The server uploads bytes itself only if Azure refuses to copy them.
     assert container.uploaded_blocks == (0 if copy_works else 39)
-    assert set(os.listdir(tempfile.gettempdir())) == before
+    assert os.listdir(tempfile.gettempdir()) == []
     # Chunks survive the merge until the caller has recorded the result.
     assert len(container.list_blobs("videos/iv/chunks/")) == 40
     Azure.delete_chunks(merged.sources)

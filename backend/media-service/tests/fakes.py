@@ -55,7 +55,8 @@ class _Blob:
 
     def stage_block(self, block_id, data):
         assert data, "Azure rejects empty blocks"
-        self.container.uploaded_blocks += 1
+        with self.container.lock:
+            self.container.uploaded_blocks += 1
         self.container.blocks[(self.name, block_id)] = bytes(data)
 
     def stage_block_from_url(self, block_id, source_url, source_content_md5=None, **_):
@@ -81,6 +82,7 @@ class FakeContainer:
         self.blobs, self.blocks, self.downloads = {}, {}, []
         self.copy_from_url_works = True
         self.uploaded_blocks = self.commits = 0
+        self.lock = threading.Lock()
 
     def get_blob_client(self, name):
         return _Blob(self, name)
