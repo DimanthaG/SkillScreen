@@ -1,11 +1,14 @@
 from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
+import os
 import sys
 
-# URL from the running container environment
-db_url = "postgresql://intervuai:LOYALlist_2025@skillscreen-postgres.postgres.database.azure.com:5432/skillscreen_database?sslmode=require"
+db_url = os.getenv("DATABASE_URL")
+if not db_url:
+    print("DATABASE_URL is not set")
+    sys.exit(1)
 
-print(f"Attempting to connect to: {db_url}")
+print("Attempting to connect to the database in DATABASE_URL")
 
 try:
     engine = create_engine(db_url)
@@ -18,5 +21,5 @@ try:
     
     connection.close()
 except Exception as e:
-    print(f"Failed to connect: {e}")
+    print(f"Failed to connect: {type(e).__name__}")
     sys.exit(1)

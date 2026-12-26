@@ -14,10 +14,11 @@ class AzureResumeStorage:
     
     def __init__(self):
         # Parse the SAS URL to get container URL and SAS token
-        sas_url = os.getenv(
-            "AZURE_RESUME_SAS_URL",
-            "https://skillscreenstorage00.blob.core.windows.net/resumes?sp=racwdl&st=2025-11-18T22:03:40Z&se=2026-01-01T06:18:40Z&spr=https&sv=2024-11-04&sr=c&sig=OwDaTiu32nUCTpk3OCrcHtwbUELDWpGBh8PGcNZ3r0o%3D"
-        )
+        sas_url = os.getenv("AZURE_RESUME_SAS_URL")
+        if not sas_url:
+            # Fail on first use, not here: candidates are still saved without an upload
+            self._container_client = None
+            return
         
         parsed_url = urlparse(sas_url)
         # Extract container name from path (e.g., "/resumes" -> "resumes")
@@ -31,7 +32,13 @@ class AzureResumeStorage:
             account_url=self.account_url,
             credential=self.sas_token
         )
-        self.container_client = self.blob_service_client.get_container_client(self.container_name)
+        self._container_client = self.blob_service_client.get_container_client(self.container_name)
+    
+    @property
+    def container_client(self):
+        if self._container_client is None:
+            raise RuntimeError("AZURE_RESUME_SAS_URL is not set; resume storage is unavailable")
+        return self._container_client
     
     def upload_resume(self, file_content: bytes, candidate_id: str, filename: str) -> str:
         """

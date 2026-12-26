@@ -14,19 +14,15 @@ import { AnimatedGradientBackground } from '@/components/ui/animated-gradient-ba
 
 export default function Home() {
   const router = useRouter();
-  const { user, isAuthenticated, isLoading, getToken } = useAuth();
+  const { user, isAuthenticated, isLoading } = useAuth();
   
   useEffect(() => {
-    // Log the token
-    const token = getToken();
-    console.log('Current JWT Token:', token);
-    
     // Original redirect logic
     if (isAuthenticated && user && !isLoading) {
       const dashboardPath = user.userType === 'recruiter' ? '/recruiter' : '/candidate';
       router.push(dashboardPath);
     }
-  }, [isAuthenticated, user, isLoading, router, getToken]);
+  }, [isAuthenticated, user, isLoading, router]);
 
   // Show loading state while checking authentication
   if (isLoading) {

@@ -58,22 +58,29 @@ Our platform follows a **microservices architecture** with clear separation betw
    cd SkillScreen
    ```
 
-2. **Start all services**
+2. **Configure secrets**
+   ```bash
+   cp .env.example .env   # then set DATABASE_URL and SECRET_KEY
+   for s in assessment-service audio-ai-service interview-service; do cp -n backend/$s/.env.example backend/$s/.env; done
+   ```
+   The root `.env` takes precedence over the service files for variables listed in `docker-compose.dev.yml`.
+
+3. **Start all services**
    ```bash
    docker-compose -f docker-compose.dev.yml up -d
    ```
 
-3. **Check service status**
+4. **Check service status**
    ```bash
    docker-compose -f docker-compose.dev.yml ps
    ```
 
-4. **View service logs**
+5. **View service logs**
    ```bash
    docker-compose -f docker-compose.dev.yml logs -f
    ```
 
-5. **Stop all services**
+6. **Stop all services**
    ```bash
    docker-compose -f docker-compose.dev.yml down
    ```
