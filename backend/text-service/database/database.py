@@ -3,6 +3,7 @@ Database connection and session management for SkillScreen
 """
 
 from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker, Session
 from sqlalchemy.pool import StaticPool
 from contextlib import contextmanager
@@ -20,23 +21,22 @@ class DatabaseManager:
     
     def _initialize_database(self):
         """Initialize database connection"""
+        # Get database URL from config or environment
+        database_url = os.getenv('DATABASE_URL', 'sqlite:///skillscreen.db')
         try:
-            # Get database URL from config or environment
-            database_url = os.getenv('DATABASE_URL', 'sqlite:///skillscreen.db')
-            
             # For SQLite, use StaticPool to handle concurrent access
             if database_url.startswith('sqlite'):
                 self.engine = create_engine(
                     database_url,
                     poolclass=StaticPool,
                     connect_args={"check_same_thread": False},
-                    echo=config.debug
+                    echo=config.is_debug()
                 )
             else:
                 # For PostgreSQL, MySQL, etc.
                 self.engine = create_engine(
                     database_url,
-                    echo=config.debug,
+                    echo=config.is_debug(),
                     pool_pre_ping=True,
                     pool_recycle=300
                 )
@@ -52,10 +52,12 @@ class DatabaseManager:
             from .models import Base
             Base.metadata.create_all(bind=self.engine)
             
-            print(f"✅ Database initialized: {database_url}")
+            # Never print the URL itself: it carries the password
+            url = make_url(database_url)
+            print(f"✅ Database initialized: {url.drivername} ({url.host or 'local'}/{url.database})")
             
         except Exception as e:
-            print(f"❌ Database initialization failed: {e}")
+            print(f"❌ Database initialization failed: {str(e).replace(database_url, '<DATABASE_URL>')}")
             raise
     
     @contextmanager
