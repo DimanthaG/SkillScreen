@@ -1,6 +1,7 @@
 from fastapi import APIRouter, UploadFile, File, HTTPException, Request, Form
 from typing import List
 import logging
+from functools import lru_cache
 from datetime import datetime, timezone
 import uuid
 
@@ -10,6 +11,11 @@ from schemas.resume_schemas import ResumeUploadResponse, APIResponse
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/resumes", tags=["resumes"])
+
+@lru_cache(maxsize=1)
+def get_resume_service() -> ResumeService:
+    """One service per process, so the Azure client and its connections are reused"""
+    return ResumeService()
 
 def create_response(data, success=True, error=None):
     """Create standardized API response"""
@@ -51,8 +57,7 @@ async def upload_resumes(
         
         logger.info(f"Received {len(files)} files for upload for organization: {organization_id}")
         
-        # Initialize resume service
-        resume_service = ResumeService()
+        resume_service = get_resume_service()
         
         # Process files with organization_id
         result = await resume_service.process_resume_upload(files, organization_id)

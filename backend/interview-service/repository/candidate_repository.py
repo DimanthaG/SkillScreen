@@ -40,6 +40,18 @@ class CandidateRepository:
             )
         ).first()
     
+    def get_candidates_by_ids(self, candidate_ids) -> Dict[str, Candidate]:
+        """Get candidates for many IDs in one query, keyed by ID string"""
+        if not candidate_ids:
+            return {}
+        rows = self.session.query(Candidate).filter(
+            and_(
+                Candidate.id.in_([uuid.UUID(i) for i in candidate_ids]),
+                Candidate.deleted_at.is_(None)
+            )
+        ).all()
+        return {str(row.id): row for row in rows}
+    
     def get_candidate_by_email(self, organization_id: str, email: str) -> Optional[Candidate]:
         """Get candidate by email within organization"""
         return self.session.query(Candidate).filter(

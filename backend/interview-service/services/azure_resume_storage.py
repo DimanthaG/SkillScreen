@@ -2,6 +2,7 @@
 Azure Blob Storage service for resume uploads
 """
 import os
+import re
 import logging
 from typing import Optional
 from azure.storage.blob import BlobServiceClient, ContentSettings
@@ -79,7 +80,7 @@ class AzureResumeStorage:
             return blob_url
             
         except Exception as e:
-            logger.error(f"Error uploading resume to Azure: {str(e)}")
+            logger.error(f"Error uploading resume to Azure: {redact_query(str(e))}")
             raise
     
     def get_resume_url(self, candidate_id: str, filename: str) -> str:
@@ -97,6 +98,10 @@ class AzureResumeStorage:
             logger.info(f"Deleted resume from Azure: {blob_name}")
             return True
         except Exception as e:
-            logger.error(f"Error deleting resume from Azure: {str(e)}")
+            logger.error(f"Error deleting resume from Azure: {redact_query(str(e))}")
             return False
 
+
+def redact_query(text: str) -> str:
+    """Hide URL query strings (they carry the SAS token) before logging"""
+    return re.sub(r'\?[^\s\'"]+', '?<redacted>', text)

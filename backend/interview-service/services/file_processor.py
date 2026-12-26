@@ -1,4 +1,5 @@
 import os
+import uuid
 import zipfile
 import tempfile
 import shutil
@@ -16,6 +17,7 @@ class FileProcessor:
     SUPPORTED_EXTENSIONS = {'.pdf', '.doc', '.docx'}
     MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
     MAX_ZIP_SIZE = 50 * 1024 * 1024   # 50MB
+    MAX_ZIP_ENTRIES = 100
     
     def __init__(self, temp_dir: str = "temp/resumes"):
         self.temp_dir = Path(temp_dir)
@@ -24,13 +26,24 @@ class FileProcessor:
     def generate_upload_id(self) -> str:
         """Generate unique upload ID"""
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        return f"upload_{timestamp}"
+        # Suffix keeps uploads in the same second out of each other's directory
+        return f"upload_{timestamp}_{uuid.uuid4().hex[:8]}"
     
     def create_upload_directory(self, upload_id: str) -> Path:
         """Create directory for upload"""
         upload_path = self.temp_dir / upload_id
         upload_path.mkdir(parents=True, exist_ok=True)
         return upload_path
+    
+    def unique_name(self, directory: Path, filename: str) -> str:
+        """Base name of filename, suffixed if it is already taken in directory"""
+        name = Path(filename).name
+        stem, suffix = Path(name).stem, Path(name).suffix
+        counter = 1
+        while (directory / name).exists():
+            name = f"{stem}_{counter}{suffix}"
+            counter += 1
+        return name
     
     def validate_file(self, filename: str, file_size: int) -> Dict[str, Any]:
         """Validate uploaded file"""
@@ -86,14 +99,25 @@ class FileProcessor:
         
         try:
             with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+                entries = [info for info in zip_ref.infolist() if not info.is_dir()]
+                if len(entries) > self.MAX_ZIP_ENTRIES:
+                    raise ValueError(f"ZIP contains more than {self.MAX_ZIP_ENTRIES} files")
+                
                 # Check total extracted size
-                total_size = sum(info.file_size for info in zip_ref.infolist())
+                total_size = sum(info.file_size for info in entries)
                 if total_size > self.MAX_ZIP_SIZE:
                     raise ValueError(f"ZIP contents exceed maximum size {self.MAX_ZIP_SIZE}")
                 
-                for file_info in zip_ref.infolist():
-                    # Skip directories and hidden files
-                    if file_info.is_dir() or file_info.filename.startswith('.'):
+                for file_info in entries:
+                    parts = file_info.filename.replace('\\', '/').split('/')
+                    filename = parts[-1]
+                    
+                    # Skip traversal/absolute names, hidden files and macOS metadata
+                    if '..' in parts or parts[0] == '' or filename.startswith('.') or '__MACOSX' in parts:
+                        continue
+                    
+                    # Only resume types are processed (nested ZIPs and other files are ignored)
+                    if Path(filename).suffix.lower() not in self.SUPPORTED_EXTENSIONS:
                         continue
                     
                     # Check individual file size
@@ -101,20 +125,30 @@ class FileProcessor:
                         logger.warning(f"Skipping large file in ZIP: {file_info.filename}")
                         continue
                     
-                    # Extract file
-                    extracted_content = zip_ref.read(file_info.filename)
-                    filename = Path(file_info.filename).name
-                    
-                    # Save extracted file
-                    extracted_path = upload_path / filename
-                    with open(extracted_path, 'wb') as f:
-                        f.write(extracted_content)
+                    try:
+                        extracted_content = zip_ref.read(file_info)
+                        disk_name = self.unique_name(upload_path, filename)
+                        extracted_path = upload_path / disk_name
+                        with open(extracted_path, 'wb') as f:
+                            f.write(extracted_content)
+                    except Exception as e:
+                        # A corrupt or encrypted member fails alone
+                        logger.warning(f"Could not extract {file_info.filename}: {e}")
+                        extracted_files.append({
+                            "filename": filename,
+                            "status": "failed",
+                            "error": str(e),
+                            "size": file_info.file_size,
+                            "source": "zip"
+                        })
+                        continue
                     
                     extracted_files.append({
                         "filename": filename,
                         "file_path": str(extracted_path),
-                        "url": f"/temp/resumes/{upload_path.name}/{filename}",
+                        "url": f"/temp/resumes/{upload_path.name}/{disk_name}",
                         "size": file_info.file_size,
+                        "status": "processed",
                         "source": "zip"
                     })
                     

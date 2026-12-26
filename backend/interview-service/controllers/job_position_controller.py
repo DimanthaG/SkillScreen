@@ -29,7 +29,7 @@ def create_response(data, success=True, error=None):
     }
 
 @router.post("", response_model=APIResponse)
-async def create_job_position(job_position: JobPositionCreate):
+def create_job_position(job_position: JobPositionCreate):
     """
     Create a new job position
     
@@ -62,7 +62,7 @@ async def create_job_position(job_position: JobPositionCreate):
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
 
 @router.get("/{job_position_id}", response_model=APIResponse)
-async def get_job_position(job_position_id: str):
+def get_job_position(job_position_id: str):
     """
     Get a specific job position by ID
     """
@@ -85,7 +85,7 @@ async def get_job_position(job_position_id: str):
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
 
 @router.get("", response_model=APIResponse)
-async def list_job_positions(
+def list_job_positions(
     organization_id: str = Query(..., description="Organization ID"),
     limit: int = Query(100, ge=1, le=1000, description="Maximum number of results"),
     offset: int = Query(0, ge=0, description="Number of results to skip"),
@@ -121,7 +121,7 @@ async def list_job_positions(
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
 
 @router.put("/{job_position_id}", response_model=APIResponse)
-async def update_job_position(
+def update_job_position(
     job_position_id: str,
     job_position: JobPositionUpdate
 ):
@@ -151,7 +151,7 @@ async def update_job_position(
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
 
 @router.patch("/{job_position_id}", response_model=APIResponse)
-async def partial_update_job_position(
+def partial_update_job_position(
     job_position_id: str,
     job_position: JobPositionUpdate
 ):
@@ -160,10 +160,10 @@ async def partial_update_job_position(
     
     All fields are optional - only provided fields will be updated
     """
-    return await update_job_position(job_position_id, job_position)
+    return update_job_position(job_position_id, job_position)
 
 @router.delete("/{job_position_id}", response_model=APIResponse)
-async def delete_job_position(job_position_id: str):
+def delete_job_position(job_position_id: str):
     """
     Soft delete a job position
     
