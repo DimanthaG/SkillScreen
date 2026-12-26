@@ -1,5 +1,6 @@
 import os
 import sys
+from contextlib import asynccontextmanager
 
 # CRITICAL: Set up paths BEFORE any imports that might need them
 # allow imports from common-service (for logger, shared stuff)
@@ -14,13 +15,20 @@ if os.path.exists(text_service_path) and text_service_path not in sys.path:
 # Now import after paths are set up
 from fastapi import FastAPI
 from dotenv import load_dotenv
-from controllers.coding_controller import router as coding_router
+from controllers.coding_controller import router as coding_router, executor_service
 
 load_dotenv()
 
 PORT = int(os.getenv("PORT", 8080))
 
-app = FastAPI(title="Coding Service")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    await executor_service.aclose()
+
+
+app = FastAPI(title="Coding Service", lifespan=lifespan)
 
 # register routes
 app.include_router(coding_router)
