@@ -2,6 +2,8 @@ from fastapi import APIRouter, HTTPException, BackgroundTasks
 from config import logger, settings
 from schemas.audio_schemas import AudioProcessRequest, AudioProcessResponse, ProcessInterviewAudioRequest, ProcessInterviewAudioResponse, CandidateAudioAnalysisResponse, CandidateTranscriptsResponse
 from services.audio_processing_service import AudioProcessingService
+from utils.concurrency import run_blocking
+from functools import partial
 
 from pydantic import BaseModel, Field
 from uuid import UUID
@@ -195,7 +197,7 @@ async def process_interview(request: AudioProcessRequest):
     processor = AudioProcessingService()
     
     # Always include analytics for interview processing
-    result = processor.process(
+    result = await processor.process_in_threadpool(
         media_url=str(request.media_url),
         session_id=request.session_id,
         candidate_id=request.candidate_id,
@@ -226,6 +228,11 @@ async def transcribe_media(request: AudioProcessRequest):
     - Audio: MP3, WAV, M4A, AAC, OGG, FLAC
     - Video: MP4, AVI, MOV, MKV, WEBM
     """
+    return await run_blocking(partial(_transcribe_media, request))
+
+
+def _transcribe_media(request: AudioProcessRequest):
+    """Blocking part of /transcribe"""
     from services.media_downloader import MediaDownloader
     from services.audio_extractor import AudioExtractor
     from services.transcription_service import TranscriptionService
@@ -237,6 +244,7 @@ async def transcribe_media(request: AudioProcessRequest):
     downloader = MediaDownloader()
     extractor = AudioExtractor()
     transcriber = TranscriptionService()
+    media_type = None
     
     try:
         # Download media

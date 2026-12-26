@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     WHISPER_MODEL_SIZE: str = "base"  # tiny, base, small, medium, large
     WHISPER_DEVICE: str = "cpu"  # cpu or cuda
     MODEL_CACHE_DIR: str = "./models"
+    WHISPER_CPU_THREADS: int = 0  # 0 = CTranslate2 default (OMP_NUM_THREADS, else 4)
+    WHISPER_NUM_WORKERS: int = 1  # transcriptions one model runs in parallel
+    AUDIO_MAX_CONCURRENT_JOBS: int = 2  # request-handled jobs running at once
     
     # Processing Settings
     MAX_VIDEO_DURATION_MINUTES: int = 30
@@ -41,7 +44,7 @@ class Settings(BaseSettings):
     # Polling Configuration
     POLLING_INTERVAL_SECONDS: int = 3600  # 1 hour default
     POLLING_BATCH_SIZE: int = 10
-    POLLING_ENABLED: bool = True
+    POLLING_ENABLED: bool = False  # processes the whole backlog, without locking
 
 
     

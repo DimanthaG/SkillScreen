@@ -224,7 +224,8 @@ class InterviewAudioProcessingService:
         return processor.process(
             media_url=media_path,
             session_id=session_id,
-            include_analytics=True
+            include_analytics=True,
+            is_local_file=True  # already downloaded; do not copy it again
         )
 
     def _handle_unexpected_error(
@@ -403,12 +404,14 @@ class InterviewAudioProcessingService:
             # 4. Save evidence clips
             speaker_changes = cheating_detection.get('speaker_changes', [])
             for i, change in enumerate(speaker_changes[:5]):
+                # Changes carry a single timestamp: clip 2s before to 3s after
+                timestamp_sec = change.get('timestamp', 0)
                 clip_data = {
                     'interview_id': interview_id,
                     'session_id': session_id,
                     'media_file_id': media_file_id,
-                    'start_ms': int(change.get('start', 0) * 1000),
-                    'end_ms': int(change.get('end', 0) * 1000),
+                    'start_ms': max(0, int((timestamp_sec - 2) * 1000)),
+                    'end_ms': int((timestamp_sec + 3) * 1000),
                     'label': f"speaker_change_{i+1}: {change.get('from_speaker')}→{change.get('to_speaker')}"
                 }
                 repo.save_evidence_clip(clip_data)

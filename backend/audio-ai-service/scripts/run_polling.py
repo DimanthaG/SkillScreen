@@ -22,7 +22,7 @@ def main():
     logger.info("=" * 60)
     
     # Check if polling is enabled
-    if not getattr(settings, 'POLLING_ENABLED', True):
+    if not getattr(settings, 'POLLING_ENABLED', False):
         logger.warning("⚠️ Polling is disabled in settings. Exiting.")
         return
     

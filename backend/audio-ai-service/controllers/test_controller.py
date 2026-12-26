@@ -6,6 +6,8 @@ from services.media_downloader import MediaDownloader
 from services.audio_extractor import AudioExtractor
 from services.transcription_service import TranscriptionService
 from services.filler_detection_service import FillerDetectionService
+from utils.concurrency import run_blocking
+from functools import partial
 
 
 router = APIRouter()
@@ -39,7 +41,7 @@ async def process_audio(request: AudioProcessRequest):
     
     processor = AudioProcessingService()
     
-    result = processor.process(
+    result = await processor.process_in_threadpool(
         media_url=str(request.media_url),
         session_id=request.session_id,
         candidate_id=request.candidate_id
@@ -53,6 +55,11 @@ async def process_audio(request: AudioProcessRequest):
 @router.post("/extraction")
 async def test_extraction(request: AudioProcessRequest):
     """Test video download and audio extraction only"""
+    return await run_blocking(partial(_run_extraction, request))
+
+
+def _run_extraction(request: AudioProcessRequest):
+    """Blocking part of test_extraction"""
     from services.media_downloader import MediaDownloader
     from services.audio_extractor import AudioExtractor
     
@@ -89,6 +96,11 @@ async def test_extraction(request: AudioProcessRequest):
 @router.post("/transcription")
 async def test_transcription(request: AudioProcessRequest):
     """Test full pipeline: download → extract → transcribe"""
+    return await run_blocking(partial(_run_transcription, request))
+
+
+def _run_transcription(request: AudioProcessRequest):
+    """Blocking part of test_transcription"""
     from services.media_downloader import MediaDownloader
     from services.audio_extractor import AudioExtractor
     from services.transcription_service import TranscriptionService
@@ -142,6 +154,11 @@ async def test_filler_detection(request: AudioProcessRequest):
     
     Tests both transcript-based and audio-based filler detection
     """
+    return await run_blocking(partial(_run_filler_detection, request))
+
+
+def _run_filler_detection(request: AudioProcessRequest):
+    """Blocking part of test_filler_detection"""
     logger.info(f"Test: Combined filler detection")
     logger.info(f"Media URL: {request.media_url}")
     
@@ -149,6 +166,7 @@ async def test_filler_detection(request: AudioProcessRequest):
     extractor = AudioExtractor()
     transcriber = TranscriptionService()
     filler_detector = FillerDetectionService()
+    media_type = None
     
     try:
         # Download
