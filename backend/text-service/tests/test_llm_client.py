@@ -203,3 +203,17 @@ def test_resume_parsing_runs_off_the_event_loop(app_module, monkeypatch):
     finally:
         app_module.app.router.routes.pop()
     assert threads['parser'] != loop_ident
+
+
+def test_response_is_not_compared_with_itself(app_module):
+    """Duplicate means similar to two or more *earlier* responses."""
+    from fastapi.testclient import TestClient
+    text = "I maintained a billing system for three years"
+    with TestClient(app_module.app) as client:
+        candidate = client.post('/candidates', json={"name": "A", "email": "a@example.com"}).json()
+        job = client.post('/jobs', json={"title": "Dev", "company": "C", "description": "D"}).json()
+        session_id = client.post('/interviews/start', json={
+            "candidate_id": candidate["candidate_id"], "job_id": job["job_id"]}).json()["session_id"]
+        counts = [client.post(f'/interviews/{session_id}/respond', json={"response_text": text})
+                  .json()["duplicate_count"] for _ in range(3)]
+    assert counts == [0, 0, 1]

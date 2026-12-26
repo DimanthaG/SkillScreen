@@ -487,7 +487,8 @@ async def submit_response(session_id: str, response: InterviewResponse):
     # Check for duplicate responses (improved logic)
     similarity = 0.0  # Initialize similarity variable
     if session["responses_received"] > 0:
-        previous_responses = session.get("response_history", [])
+        # The current response is already last in the history; don't compare it with itself
+        previous_responses = session.get("response_history", [])[:-1]
         similarity_count = 0
         
         for prev_response in previous_responses:
@@ -497,8 +498,9 @@ async def submit_response(session_id: str, response: InterviewResponse):
             else:
                 prev_text = str(prev_response)
             
-            similarity = calculate_similarity(response_text, prev_text)
-            if similarity > 0.8:  # 80% similarity threshold
+            score_vs_prev = calculate_similarity(response_text, prev_text)
+            similarity = max(similarity, score_vs_prev)
+            if score_vs_prev > 0.8:  # 80% similarity threshold
                 similarity_count += 1
         
         # Only flag as duplicate if similar to 2 or more previous responses
