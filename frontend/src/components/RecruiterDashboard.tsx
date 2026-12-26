@@ -116,8 +116,13 @@ export default function RecruiterDashboard() {
         return;
       }
 
-      // Fetch all interviews
-      const interviewsResponse = await apiClient.getAllInterviews(organizationId);
+      // Interviews and candidates are independent, so request them together
+      const [interviewsResult, candidatesResult] = await Promise.allSettled([
+        apiClient.getAllInterviews(organizationId),
+        apiClient.getAllCandidates(),
+      ]);
+      if (interviewsResult.status === 'rejected') throw interviewsResult.reason;
+      const interviewsResponse = interviewsResult.value;
       let fetchedInterviews: any[] = [];
       if (interviewsResponse.success) {
         fetchedInterviews = interviewsResponse.data.interviews || [];
@@ -169,8 +174,8 @@ export default function RecruiterDashboard() {
 
       setInterviews([...dummyInterviews, ...fetchedInterviews]);
 
-      // Fetch all candidates
-      const candidatesResponse = await apiClient.getAllCandidates();
+      if (candidatesResult.status === 'rejected') throw candidatesResult.reason;
+      const candidatesResponse = candidatesResult.value;
       if (candidatesResponse.success) {
         setCandidates(candidatesResponse.data.candidates || []);
       }

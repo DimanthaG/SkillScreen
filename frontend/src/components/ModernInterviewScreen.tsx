@@ -11,6 +11,7 @@ import { apiClient } from '@/lib/api';
 import { getDemoInterviewQuestions } from '@/lib/demoHelpers';
 import { API_BASE_URL } from '@/lib/config';
 import { getInterviewToken } from '@/lib/interviewToken';
+import { ChunkUploader, UploadTarget } from '@/lib/chunkUploader';
 
 interface ModernInterviewScreenProps {
   participantName: string;
@@ -92,7 +93,10 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
 
   // Media recording refs
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const recordedChunksRef = useRef<Blob[]>([]);
+  const uploaderRef = useRef<ChunkUploader | null>(null);
+  // Refs, not state: recording is started from a closure that predates the state updates.
+  const uploadTargetRef = useRef<UploadTarget | null>(null);
+  const isFinishingRef = useRef(false);
   const streamRef = useRef<MediaStream | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -132,7 +136,7 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
   // Warn user before leaving page during recording
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (isRecording) {
+      if (isRecording || uploaderRef.current?.hasUnsaved) {
         e.preventDefault();
         e.returnValue = 'You are currently recording an interview. Are you sure you want to leave?';
         return 'You are currently recording an interview. Are you sure you want to leave?';
@@ -160,6 +164,7 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
           currentInterviewId = tokenData.interviewId;
           setInterviewId(currentInterviewId);
           setSessionId(tokenData.sessionId || currentInterviewId);
+          uploadTargetRef.current = { interviewId: currentInterviewId, sessionId: tokenData.sessionId || currentInterviewId };
         }
       }
 
@@ -180,7 +185,10 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
 
           setCurrentQuestion(first_question);
           setQuestionNumber(question_number || 1);
-          if (session_id) setSessionId(session_id);
+          if (session_id) {
+            setSessionId(session_id);
+            if (uploadTargetRef.current) uploadTargetRef.current.sessionId = session_id;
+          }
 
           // Open question modal and speak
           setIsQuestionModalOpen(true);
@@ -208,6 +216,8 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
     return () => {
       isActive = false;
       cleanupRecording();
+      uploaderRef.current?.dispose();
+      uploaderRef.current = null;
       if ('speechSynthesis' in globalThis) {
         globalThis.speechSynthesis.cancel();
       }
@@ -294,7 +304,15 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
 
       console.log('✅ Media stream obtained:', stream);
       streamRef.current = stream;
-      recordedChunksRef.current = [];
+      const uploader = new ChunkUploader({
+        baseUrl: API_BASE_URL,
+        getTarget: () => uploadTargetRef.current,
+        getAuthHeaders: (): Record<string, string> => {
+          const token = getToken();
+          return token ? { 'Authorization': `Bearer ${token}` } : {};
+        }
+      });
+      uploaderRef.current = uploader;
 
       // Attach stream to video element
       if (localVideoRef.current) {
@@ -330,13 +348,7 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
       console.log('✅ MediaRecorder created, state:', mediaRecorder.state);
 
       mediaRecorder.ondataavailable = (event) => {
-        console.log(`ondataavailable fired, data size: ${event.data.size}`);
-        if (event.data.size > 0) {
-          recordedChunksRef.current.push(event.data);
-          console.log(`Recorded chunk ${recordedChunksRef.current.length}, size: ${event.data.size}`);
-        } else {
-          console.warn('Received empty chunk');
-        }
+        uploader.add(event.data); // empty chunks are ignored
       };
 
       mediaRecorder.onerror = (event) => {
@@ -428,42 +440,23 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
       return;
     }
 
+    // A second End click must not stop or finalize twice
+    if (isFinishingRef.current) return;
+    isFinishingRef.current = true;
+
     console.log('Stop recording called');
     console.log('MediaRecorder state:', mediaRecorderRef.current?.state);
-    console.log('Current chunks count:', recordedChunksRef.current.length);
 
     // Create a promise that resolves when the final chunk is received
     const finalChunkPromise = new Promise<void>((resolve) => {
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         console.log('MediaRecorder is active, setting up final chunk capture...');
 
-        // Keep track of whether we've received the final chunk
-        let finalChunkReceived = false;
-
-        // Set up handler to capture the final chunk
-        const handleFinalData = (event: BlobEvent) => {
-          console.log(`Final dataavailable event: size=${event.data.size}`);
-          if (event.data.size > 0) {
-            recordedChunksRef.current.push(event.data);
-            console.log(`Final chunk received: ${recordedChunksRef.current.length}`);
-            finalChunkReceived = true;
-          } else {
-            console.warn('Final chunk is empty');
-          }
-        };
-
-        // Set up onstop handler
+        // Set up onstop handler; the final dataavailable event fires before it
         mediaRecorderRef.current.onstop = () => {
           console.log('MediaRecorder onstop fired');
-          // Wait a bit to ensure ondataavailable completes
-          setTimeout(() => {
-            console.log(`Final chunk count after stop: ${recordedChunksRef.current.length}, final chunk received: ${finalChunkReceived}`);
-            resolve();
-          }, 200);
+          resolve();
         };
-
-        // Add the final data handler
-        mediaRecorderRef.current.addEventListener('dataavailable', handleFinalData);
 
         // Stop the recorder - this will trigger ondataavailable then onstop
         mediaRecorderRef.current.stop();
@@ -477,18 +470,15 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
     // Wait for the final chunk to be captured
     await finalChunkPromise;
 
-    console.log(`Total chunks captured: ${recordedChunksRef.current.length}`);
-
     // Now cleanup to prevent any more events
     cleanupRecording();
 
     try {
-      // Get interview_id before uploading chunks
-      let finalInterviewIdForChunks = interviewId;
-      if (!finalInterviewIdForChunks && fromToken) {
-        const tokenData = getInterviewToken();
-        finalInterviewIdForChunks = tokenData?.interviewId || '';
-      }
+      // Ids the chunks were uploaded under while recording
+      const target = uploadTargetRef.current;
+      const finalInterviewIdForChunks = target?.interviewId;
+      const sessionId = target?.sessionId;
+      const uploader = uploaderRef.current;
 
       if (!finalInterviewIdForChunks) {
         console.error('Missing interview_id for chunk upload');
@@ -502,70 +492,32 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
         return;
       }
 
-      // Upload all chunks sequentially
-      const totalChunks = recordedChunksRef.current.length;
-      console.log(`Uploading ${totalChunks} chunks for interview ${finalInterviewIdForChunks}...`);
-
-      const headers: Record<string, string> = user ? { ...getAuthHeaders() } : {};
-      delete headers['Content-Type'];
-
-      for (let i = 0; i < recordedChunksRef.current.length; i++) {
-        const chunk = recordedChunksRef.current[i];
-        const chunkFilename = `chunk_${String(i).padStart(4, '0')}.webm`;
-
-        const formData = new FormData();
-        formData.append('file', new Blob([chunk], { type: 'video/webm' }), chunkFilename);
-        formData.append('interview_id', finalInterviewIdForChunks);
-        formData.append('session_id', sessionId);
-        formData.append('chunk_index', String(i));
-        formData.append('total_chunks', String(totalChunks));
-
-        try {
-          const response = await fetch(`${API_BASE_URL}/media/upload_chunk`, {
-            method: 'POST',
-            headers: headers,
-            body: formData
-          });
-
-          if (!response.ok) {
-            const errorText = await response.text();
-            console.error(`Failed to upload chunk ${i}:`, errorText);
-          } else {
-            console.log(`Uploaded chunk ${i + 1}/${totalChunks}`);
-          }
-        } catch (error) {
-          console.error(`Failed to upload chunk ${i}:`, error);
-          // Continue with other chunks even if one fails
-        }
+      if (!uploader) {
+        alert('Failed to save interview: nothing was recorded.');
+        return;
       }
 
-      console.log('All chunks uploaded, finalizing...');
-      const userId = user?.id || sessionId; // Use sessionId for token-based interviews
-
-      // Use the same interview_id that was used for chunk uploads
-      console.log('Finalize request data:', {
-        user_id: userId,
-        session_id: sessionId,
-        candidate_id: participantName,
-        interview_id: finalInterviewIdForChunks
-      });
-
-      // Finalize upload on media service
-      const finalizeResponse = await fetch(`${API_BASE_URL}/media/finalize_upload`, {
-        method: 'POST',
-        headers: user ? getAuthHeaders() : { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          user_id: userId,
-          session_id: sessionId,
-          candidate_id: participantName,
-          interview_id: finalInterviewIdForChunks
-        })
-      });
-
-      const finalizeData = await finalizeResponse.json();
+      // Upload what is left, then finalize on the media service
+      let finalizeData: any;
+      for (;;) {
+        try {
+          finalizeData = await uploader.finish({
+            user_id: user?.id || sessionId, // Use sessionId for token-based interviews
+            candidate_id: participantName
+          });
+          break;
+        } catch (error) {
+          if (uploaderRef.current !== uploader) return; // left the page
+          console.error('Failed to finalize interview:', error);
+          const reason = error instanceof Error ? error.message : 'unknown error';
+          if (!confirm(`Failed to save interview: ${reason}.\n\nKeep this tab open. Press OK to retry now, or Cancel and use "End Interview" to retry later.`)) {
+            return;
+          }
+        }
+      }
       console.log('Finalize response:', finalizeData);
 
-      if (finalizeData.status === 'done') {
+      if (finalizeData.status === 'done' || finalizeData.status === 'completed') {
         // Use the interview_id that was used for chunk uploads (consistent throughout)
         const finalInterviewId = finalInterviewIdForChunks || finalizeData.interview_id;
         const videoPath = finalizeData.file;
@@ -594,7 +546,8 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
         // Video path format: /user_id/filename.mp4 -> http://media-service:8080/video/user_id/filename.mp4
         const videoUrl = `http://media-service:8080/video${videoPath}`;
         console.log('Transcribing video from:', videoUrl);
-        apiClient.audioTranscribe({
+        // A 'completed' response has no file path to transcribe from
+        if (videoPath) apiClient.audioTranscribe({
           media_url: videoUrl,
           session_id: sessionId,
           candidate_id: participantName
@@ -635,9 +588,6 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
           { method: 'POST', headers: getAuthHeaders() }
         );
 
-        // Clear recorded chunks to free memory
-        recordedChunksRef.current = [];
-
         // For token-based interviews, clear the token after completion
         if (fromToken) {
           console.log('🧹 Clearing interview token after completion');
@@ -652,14 +602,12 @@ export default function ModernInterviewScreen({ participantName, fromToken = fal
           console.log('Redirecting to interview summary...');
           router.push(`/interview-summary?id=${finalInterviewId}&processing=true`);
         }
-      } else if (finalizeData.error) {
-        // Handle error from media service
-        console.error('Finalize error:', finalizeData.error);
-        alert(`Failed to finalize interview: ${finalizeData.error}`);
       }
     } catch (error) {
       console.error('Failed to finalize interview:', error);
       alert('Failed to save interview. Please try again.');
+    } finally {
+      isFinishingRef.current = false;
     }
   };
 
