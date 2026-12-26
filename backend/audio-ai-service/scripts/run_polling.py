@@ -33,7 +33,7 @@ def main():
     logger.info("Configuration:")
     logger.info(f"  - Polling Interval: {interval}s ({interval/3600:.1f} hours)")
     logger.info(f"  - Batch Size: {batch_size} files")
-    logger.info(f"  - Database: {settings.DATABASE_URL[:50]}...")
+    logger.info(f"  - Database: {'configured' if settings.DATABASE_URL else 'not configured'}")
     logger.info("")
     
     # Create polling service
