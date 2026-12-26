@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 os.environ.setdefault("JUDGE0_RAPIDAPI_KEY", "test-key")
 
 from services.code_execution_service import CodeExecutionService
+from services.web_scraper_service import WebScraperService
 
 
 def b64(text):
@@ -257,3 +258,27 @@ def test_missing_key(monkeypatch):
     monkeypatch.delenv("JUDGE0_RAPIDAPI_KEY")
     with pytest.raises(RuntimeError):
         CodeExecutionService()
+
+
+def test_inspiration_sources_are_fetched_concurrently():
+    async def scenario():
+        scraper = WebScraperService()
+        started = []
+        all_started = asyncio.Event()
+
+        def source(name):
+            async def fetch(**kwargs):
+                started.append(name)
+                if len(started) == 3:
+                    all_started.set()
+                await asyncio.wait_for(all_started.wait(), 1)
+                return [name]
+            return fetch
+
+        for name in ("leetcode", "geeksforgeeks", "stackoverflow"):
+            setattr(scraper, f"get_{name}_questions", source(name))
+        return await scraper.get_question_inspiration("easy", [], [])
+
+    assert asyncio.run(scenario()) == {
+        "leetcode": ["leetcode"], "geeksforgeeks": ["geeksforgeeks"], "stackoverflow": ["stackoverflow"],
+    }

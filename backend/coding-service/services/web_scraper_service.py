@@ -1,6 +1,7 @@
 """
 Web Scraper Service for Question Inspiration
 """
+import asyncio
 import httpx
 import json
 from typing import Dict, List, Optional, Any
@@ -127,14 +128,15 @@ class WebScraperService:
             inspiration = {"leetcode": [], "geeksforgeeks": [], "stackoverflow": []}
             _log(f"Getting question inspiration: difficulty={difficulty}, topics={topics}, skills={skills}")
             
-            # Fetch from all sources in parallel would be better, but sequential for now
-            leetcode_questions = await self.get_leetcode_questions(difficulty=difficulty, topic=topics[0] if topics else None)
+            # Sources are independent and each method handles its own errors.
+            topic = topics[0] if topics else None
+            leetcode_questions, geeksforgeeks_questions, stackoverflow_questions = await asyncio.gather(
+                self.get_leetcode_questions(difficulty=difficulty, topic=topic),
+                self.get_geeksforgeeks_questions(difficulty=difficulty, topic=topic),
+                self.get_stackoverflow_questions(tags=skills[:3] if skills else ["programming"]),
+            )
             inspiration["leetcode"] = leetcode_questions
-            
-            geeksforgeeks_questions = await self.get_geeksforgeeks_questions(difficulty=difficulty, topic=topics[0] if topics else None)
             inspiration["geeksforgeeks"] = geeksforgeeks_questions
-            
-            stackoverflow_questions = await self.get_stackoverflow_questions(tags=skills[:3] if skills else ["programming"])
             inspiration["stackoverflow"] = stackoverflow_questions
             
             total = len(leetcode_questions) + len(geeksforgeeks_questions) + len(stackoverflow_questions)
