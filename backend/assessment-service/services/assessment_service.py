@@ -1,4 +1,6 @@
+import asyncio
 import sys
+import weakref
 sys.path.append('/common-service')
 
 from db import UnitOfWork
@@ -13,6 +15,9 @@ from config.logger import logger, log_assessment_started, log_assessment_complet
 
 UNKNOWN_TIME = 'Unknown time'
 
+# Shared by every AssessmentService instance (scheduler and API have one each)
+_interview_locks = weakref.WeakValueDictionary()
+
 
 class AssessmentService:
     """Core service for assessment orchestration"""
@@ -26,7 +31,7 @@ class AssessmentService:
         interview_id: str,
         custom_weights: Optional[Dict[str, float]],
         interview: Dict,
-        repo: AssessmentRepository,
+        job_position: Optional[Dict],
         has_coding: bool
     ) -> tuple[Dict[str, float], str]:
         """Determine weights from custom, LLM, or defaults"""
@@ -45,7 +50,6 @@ class AssessmentService:
             logger.info("using_default_weights", interview_id=interview_id, weights=weights)
             return weights, "default"
 
-        job_position = repo.get_job_position(str(job_position_id))
         if not job_position:
             weights = self._get_default_weights(has_coding)
             logger.info("using_default_weights_no_job", interview_id=interview_id, weights=weights)
@@ -163,6 +167,21 @@ class AssessmentService:
             Assessment data or error
         """
 
+        key = interview_id.lower()
+        lock = _interview_locks.get(key)
+        if lock is None:
+            lock = _interview_locks[key] = asyncio.Lock()
+
+        async def run_exclusively():
+            async with lock:
+                # DB and LLM calls are blocking: keep them off the event loop
+                return await asyncio.to_thread(self._generate_assessment, interview_id, custom_weights)
+
+        # Shielded so a cancelled caller cannot release the lock while the thread still runs
+        return await asyncio.shield(run_exclusively())
+
+    def _generate_assessment(self, interview_id: str, custom_weights: Optional[Dict[str, float]]) -> Dict:
+        """Blocking body of generate_assessment. No DB session is held during LLM calls."""
         log_assessment_started(interview_id)
 
         try:
@@ -171,37 +190,41 @@ class AssessmentService:
 
                 # 1. Check if assessment already exists
                 if repo.assessment_exists(interview_id):
-                    logger.warning("assessment_already_exists", interview_id=interview_id)
-                    return {"status": "already_exists", "interview_id": interview_id}
+                    return self._already_exists(interview_id)
 
                 # 2. Verify all AI services completed
                 completion_status = repo.check_sessions_with_timeout(interview_id, timeout_minutes=30)
 
-            # Handle incomplete services
-            if not completion_status['all_complete']:
-                if not completion_status['stuck_sessions']:
-                    logger.info("services_incomplete", interview_id=interview_id)
-                    return {"status": "incomplete", "interview_id": interview_id}
+                # Handle incomplete services
+                if not completion_status['all_complete']:
+                    if not completion_status['stuck_sessions']:
+                        logger.info("services_incomplete", interview_id=interview_id)
+                        return {"status": "incomplete", "interview_id": interview_id}
 
-                is_partial_assessment = True
-                stuck_session_ids = completion_status['stuck_sessions']
-                logger.warning(
-                    "generating_partial_assessment_timeout",
-                    interview_id=interview_id,
-                    stuck_sessions=stuck_session_ids
-                )
-            else:
-                is_partial_assessment = False
-                stuck_session_ids = []
+                    is_partial_assessment = True
+                    stuck_session_ids = completion_status['stuck_sessions']
+                    logger.warning(
+                        "generating_partial_assessment_timeout",
+                        interview_id=interview_id,
+                        stuck_sessions=stuck_session_ids
+                    )
+                else:
+                    is_partial_assessment = False
+                    stuck_session_ids = []
 
-            # 3. Get interview info
-            interview = repo.get_interview_info(interview_id)
-            if not interview:
-                logger.error("interview_not_found", interview_id=interview_id)
-                return {"status": "error", "message": "Interview not found"}
+                # 3. Get interview info
+                interview = repo.get_interview_info(interview_id)
+                if not interview:
+                    logger.error("interview_not_found", interview_id=interview_id)
+                    return {"status": "error", "message": "Interview not found"}
 
-            # 4. Get all AI analysis results
-            all_analyses = repo.get_all_ai_analysis_for_interview(interview_id)
+                # 4. Get all AI analysis results
+                all_analyses = repo.get_all_ai_analysis_for_interview(interview_id)
+
+                job_position = None
+                if not custom_weights and settings.use_llm_weights and interview.get('job_position_id'):
+                    job_position = repo.get_job_position(str(interview['job_position_id']))
+
             if is_partial_assessment:
                 all_analyses = [
                     a for a in all_analyses
@@ -226,15 +249,19 @@ class AssessmentService:
                     interview_id=interview_id,
                     evidence_count=len(cheating_evidence)
                 )
-                return self._generate_cheating_rejection_assessment(
-                    interview_id=interview_id,
-                    cheating_evidence=cheating_evidence,
-                    repo=repo
-                )
+                with UnitOfWork() as uow:
+                    repo = AssessmentRepository(uow)
+                    if not repo.claim_assessment_creation(interview_id):
+                        return self._already_exists(interview_id)
+                    return self._generate_cheating_rejection_assessment(
+                        interview_id=interview_id,
+                        cheating_evidence=cheating_evidence,
+                        repo=repo
+                    )
 
             # 6. Determine weights
             weights, weights_source = self._determine_weights(
-                interview_id, custom_weights, interview, repo, has_coding
+                interview_id, custom_weights, interview, job_position, has_coding
             )
 
             # 7. Aggregate scores from each service
@@ -273,37 +300,42 @@ class AssessmentService:
                 coding_highlights=coding_highlights
             )
 
-            # Handle partial assessment
-            if is_partial_assessment:
-                llm_result = self._process_partial_assessment(
-                    interview_id, repo, stuck_session_ids, llm_result
+            with UnitOfWork() as uow:
+                repo = AssessmentRepository(uow)
+                if not repo.claim_assessment_creation(interview_id):
+                    return self._already_exists(interview_id)
+
+                # Handle partial assessment
+                if is_partial_assessment:
+                    llm_result = self._process_partial_assessment(
+                        interview_id, repo, stuck_session_ids, llm_result
+                    )
+
+                # Build and save assessment
+                assessment_data = self._build_assessment_data(
+                    interview_id=interview_id,
+                    scores={
+                        'overall': overall_score,
+                        'soft_skills': soft_skills_score,
+                        'communication': communication_score,
+                        'technical': technical_score,
+                        'proctoring_risk': proctoring_risk_score
+                    },
+                    llm_result=llm_result,
+                    analyses={
+                        'audio': audio_analyses,
+                        'video': video_analyses,
+                        'text': text_analyses,
+                        'coding': coding_analyses
+                    },
+                    weights=weights,
+                    weights_source=weights_source,
+                    is_partial_assessment=is_partial_assessment,
+                    stuck_session_ids=stuck_session_ids,
+                    repo=repo
                 )
 
-            # Build and save assessment
-            assessment_data = self._build_assessment_data(
-                interview_id=interview_id,
-                scores={
-                    'overall': overall_score,
-                    'soft_skills': soft_skills_score,
-                    'communication': communication_score,
-                    'technical': technical_score,
-                    'proctoring_risk': proctoring_risk_score
-                },
-                llm_result=llm_result,
-                analyses={
-                    'audio': audio_analyses,
-                    'video': video_analyses,
-                    'text': text_analyses,
-                    'coding': coding_analyses
-                },
-                weights=weights,
-                weights_source=weights_source,
-                is_partial_assessment=is_partial_assessment,
-                stuck_session_ids=stuck_session_ids,
-                repo=repo
-            )
-
-            assessment_id = repo.save_assessment(assessment_data)
+                assessment_id = repo.save_assessment(assessment_data)
 
             log_assessment_completed(
                 interview_id=interview_id,
@@ -335,6 +367,10 @@ class AssessmentService:
                 "message": f"Assessment generation failed: {str(e)}"
             }
     
+    def _already_exists(self, interview_id: str) -> Dict:
+        logger.warning("assessment_already_exists", interview_id=interview_id)
+        return {"status": "already_exists", "interview_id": interview_id}
+
     def _detect_cheating_violations(
         self, 
         audio_analyses: List[Dict], 

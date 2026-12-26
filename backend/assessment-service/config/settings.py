@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     # Assessment Scheduler Configuration
     assessment_check_interval_minutes: int = Field(default=10, alias="ASSESSMENT_CHECK_INTERVAL_MINUTES")
     assessment_grace_period_minutes: int = Field(default=5, alias="ASSESSMENT_GRACE_PERIOD_MINUTES")
+    assessment_max_concurrency: int = Field(default=3, ge=1, alias="ASSESSMENT_MAX_CONCURRENCY")
     
     # LLM Configuration (Groq API)
     groq_api_key: str = Field(default="", alias="GROQ_API_KEY")

@@ -19,6 +19,7 @@ class AssessmentScheduler:
         self.scheduler = AsyncIOScheduler()
         self.assessment_service = AssessmentService()
         self.is_running = False
+        self._run_lock = asyncio.Lock()
     
     def start(self):
         """Start the scheduler"""
@@ -84,63 +85,68 @@ class AssessmentScheduler:
         Background job that runs every 10 minutes
         Checks for completed interviews and generates assessments
         """
+        # APScheduler only guards its own runs; manual checks call this directly
+        async with self._run_lock:
+            await self._check_ready_interviews()
+
+    def _find_ready_interviews(self) -> list:
+        import sys
+        sys.path.append('/common-service')
+
+        from db import UnitOfWork
+        from repositories.assessment_repository import AssessmentRepository
+
+        with UnitOfWork() as uow:
+            repo = AssessmentRepository(uow)
+
+            # Get completed interviews without assessments
+            return repo.get_completed_interviews_without_assessment(limit=10)
+
+    async def _process_interview(self, interview_id: str, semaphore: asyncio.Semaphore) -> str:
+        """Generate one assessment and return its status; never raises"""
+        async with semaphore:
+            try:
+                logger.info("processing_interview", interview_id=interview_id)
+
+                # Generate assessment
+                result = await self.assessment_service.generate_assessment(interview_id)
+                return result['status']
+
+            except Exception as e:
+                logger.error("interview_processing_exception", interview_id=interview_id, error=str(e))
+                import traceback
+                traceback.print_exc()
+                return 'error'
+
+    async def _check_ready_interviews(self):
         logger.info("scheduler_check_started", timestamp=datetime.now().isoformat())
         
         try:
-            import sys
-            sys.path.append('/common-service')
-            
-            from db import UnitOfWork
-            from repositories.assessment_repository import AssessmentRepository
-            
             # Find ready interviews
-            with UnitOfWork() as uow:
-                repo = AssessmentRepository(uow)
-                
-                # Get completed interviews without assessments
-                ready_interviews = repo.get_completed_interviews_without_assessment(limit=10)
-                
-                if not ready_interviews:
-                    logger.info("no_interviews_ready")
-                    return
-                
-                logger.info("interviews_found", count=len(ready_interviews))
-            
-            # Process each interview
-            processed_count = 0
-            skipped_count = 0
-            error_count = 0
-            
-            for interview in ready_interviews:
-                interview_id = str(interview['id'])
-                
-                try:
-                    logger.info("processing_interview", interview_id=interview_id)
-                    
-                    # Generate assessment
-                    result = await self.assessment_service.generate_assessment(interview_id)
-                    
-                    if result['status'] == 'success':
-                        processed_count += 1
-                    elif result['status'] == 'incomplete':
-                        skipped_count += 1
-                    elif result['status'] == 'already_exists':
-                        skipped_count += 1
-                    else:
-                        error_count += 1
-                
-                except Exception as e:
-                    error_count += 1
-                    logger.error("interview_processing_exception", interview_id=interview_id, error=str(e))
-                    import traceback
-                    traceback.print_exc()
-            
+            ready_interviews = await asyncio.to_thread(self._find_ready_interviews)
+
+            if not ready_interviews:
+                logger.info("no_interviews_ready")
+                return
+
+            logger.info("interviews_found", count=len(ready_interviews))
+
+            # Process interviews with bounded concurrency
+            semaphore = asyncio.Semaphore(settings.assessment_max_concurrency)
+            statuses = await asyncio.gather(*(
+                self._process_interview(str(interview['id']), semaphore)
+                for interview in ready_interviews
+            ))
+
+            processed_count = statuses.count('success')
+            skipped_count = statuses.count('incomplete') + statuses.count('already_exists')
+
             # Summary
             log_scheduler_run(
                 interviews_found=len(ready_interviews),
                 processed=processed_count,
                 skipped=skipped_count,
-                errors=error_count
+                errors=len(statuses) - processed_count - skipped_count
             )
         
         except Exception as e:
