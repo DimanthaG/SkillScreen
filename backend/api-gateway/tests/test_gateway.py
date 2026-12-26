@@ -1,3 +1,4 @@
+import http.client
 import gzip
 import hashlib
 import importlib.util
@@ -293,6 +294,23 @@ def test_protected_paths(url, upstream, path):
 def test_host_header_cannot_fake_a_public_path(url, upstream, host):
     assert httpx.get(url + "/user/profile", headers={"Host": host}).status_code in (400, 401)
     assert not upstream.requests
+
+
+@pytest.mark.parametrize("path", [
+    "/user/onboard/../profile", "/user/onboard/%2e%2e/profile", "/user/onboard/%252e%252e/profile",
+    "/media/./x", "/media/..",
+])
+def test_dot_segments_are_rejected(url, upstream, path):
+    host, port = url.removeprefix("http://").split(":")
+    connection = http.client.HTTPConnection(host, int(port), timeout=10)  # sends the path as is
+    connection.request("GET", path)
+    assert connection.getresponse().status == 400
+    connection.close()
+    assert not upstream.requests
+
+
+def test_dots_inside_names_are_allowed(url, upstream):
+    assert httpx.get(url + "/media/videos/..a.b..webm").status_code == 200
 
 
 def test_404_unknown_service(url):

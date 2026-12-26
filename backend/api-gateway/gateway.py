@@ -7,7 +7,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 import os
 from dotenv import load_dotenv
 
@@ -75,6 +75,10 @@ app = FastAPI(title="API Gateway", lifespan=lifespan)
 def verify_jwt(request: Request):
     # The path the router matches and forwards. request.url.path is rebuilt from the Host header.
     path = request.scope["path"]
+
+    # "/user/onboard/../x" would match a public prefix here but be forwarded as "/x"
+    if any(segment in (".", "..") for segment in unquote(path).split("/")):
+        raise HTTPException(status_code=400, detail="Invalid path")
 
     # Always allow CORS preflight without auth
     if request.method == "OPTIONS":
