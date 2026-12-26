@@ -44,16 +44,21 @@ export default function CandidateDashboard() {
       try {
         setLoadingInterviews(true);
         
-        // Fetch all interviews
-        const interviewsResponse = await apiClient.getAllInterviews();
+        // Interviews and candidates are independent, so request them together
+        const [interviewsResult, candidatesResult] = await Promise.allSettled([
+          apiClient.getAllInterviews(),
+          apiClient.getAllCandidates(),
+        ]);
+        if (interviewsResult.status === 'rejected') throw interviewsResult.reason;
+        const interviewsResponse = interviewsResult.value;
         if (interviewsResponse.success) {
           const allInterviews = interviewsResponse.data.interviews || [];
           const completedInterviews = allInterviews.filter(i => i.status === 'completed');
           setInterviews(completedInterviews);
         }
 
-        // Fetch all candidates
-        const candidatesResponse = await apiClient.getAllCandidates();
+        if (candidatesResult.status === 'rejected') throw candidatesResult.reason;
+        const candidatesResponse = candidatesResult.value;
         if (candidatesResponse.success) {
           const allCandidates = candidatesResponse.data.candidates || [];
           const scheduledCandidates = allCandidates.filter(c => c.status === 'scheduled');
